@@ -356,7 +356,9 @@ def main():
     ops = llama_operators(R)
     nl = sum(1 for r in stages if r["stage"].endswith(".norm1"))
     sm = read_csv(os.path.join(R, "llama_softmax_max.csv"))
-    with_max, no_max = int(sm[0]["cycles"]), int(sm[1]["cycles"])
+    cyc = {r["mode"]: int(r["cycles"]) for r in sm}
+    abcs = {r["mode"]: int(r["abc"]) for r in sm}
+    with_max, mxm_max, no_max = cyc["sxm"], cyc["mxm"], cyc["none"]
     lay = [(int(r["layers"]), int(r["cycles"])) for r in read_csv(os.path.join(R, "llama_layers.csv"))]
     per_layer = (lay[-1][1] - lay[0][1]) / (lay[-1][0] - lay[0][0])
     end = sum(int(r["adds"]) for r in stages)
@@ -377,17 +379,25 @@ def main():
       "and unrotated copies. Rotations by w, 2w and 3w for w = 1, 4, 16 put the head's maximum in all 64 lanes "
       "after 3 round trips between the VXM and the two SXMs.")
     w("")
-    w("| softmax | cycles | logit cosine vs fp32 | top-1 agreement vs fp32 |")
-    w("|---|---:|---:|---:|")
+    w("| softmax (`llama --softmax`) | cycles | vs no max | ABC issues | logit cosine vs fp32 | top-1 agreement vs fp32 |")
+    w("|---|---:|---:|---:|---:|---:|")
     for r in sm:
-        w(f"| {r['softmax']} | {int(r['cycles']):,} | {r['logit_cosine_vs_fp32']} | {r['top1_agreement_vs_fp32']} |")
+        d = int(r["cycles"]) - no_max
+        w(f"| {r['softmax']} (`{r['mode']}`) | {int(r['cycles']):,} | {'' if not d else f'+{d:,} ({100.0 * d / no_max:.1f}%)'} | "
+          f"{int(r['abc']):,} | {r['logit_cosine_vs_fp32']} | {r['top1_agreement_vs_fp32']} |")
+    w("")
+    w("All three are bit-exact against their own integer reference. The second row is the alternative that needs "
+      "no SXM: a second score pass on a Q tile makes the scores token-major, so the max over keys becomes a "
+      "lane-wise VXM max tree, and one more ABC broadcasts it back. It rounds the max to a 1/4 grid (int8), costs "
+      f"{(abcs['mxm'] - abcs['sxm']) // nl} more ABCs per layer and is {mxm_max - with_max:,} cycles slower than the SXM "
+      "version here. Its advantage is that it does not depend on any assumed SXM timing.")
     w("")
     sc = next(o for o in ops if o[0] == "scores+max")
     w(f"The maximum costs **{with_max - no_max:,} cycles ({100.0 * (with_max - no_max) / no_max:.1f}%)**, "
       f"{(with_max - no_max) / nl:,.0f} per layer. Most of that is distance, not SXM work: the scores pipeline is "
       f"{sc[3]:,.0f} cycles deep, of which {sc[4]['wire']:,.0f} are stream-register hops (each round trip crosses a "
       f"whole hemisphere twice) and {sc[4]['sxm']:,.0f} are SXM latency. The run without the maximum clips scores "
-      "at 8 instead; it is kept only for this comparison (`llama --no-softmax-max`).")
+      "at 8 instead; it is kept only for this comparison.")
     w("")
     w(f"SXM timing is not in the paper, so it is assumed [A]: a lane shift takes {SHIFT} cycles (it moves data "
       "between superlanes, which run one cycle apart, the same reasoning as the MXM's 20) and Select takes "

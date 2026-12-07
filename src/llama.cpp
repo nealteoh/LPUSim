@@ -481,43 +481,26 @@ Buf LlamaCompiler::rope_proj(const std::string& name, const Buf& n, const Tile& 
     return out;
 }
 
-Buf LlamaCompiler::attention(int l, const Buf& x, Buf* n1_out) {
-    const LayerW& L = net_.layers[U(l)];
-    const std::string pre = std::to_string(l) + ".";
-    // run-time tiles: X and V^T on the east side, K on the west side
-    const Tile xt = alloc_tile(true, false, 4), kt = alloc_tile(true, true), vt = alloc_tile(true, false);
-    const Tile wq = load_tile(L.wq, 0, kD, 0, kD, kD, true), wrq = load_tile(L.wrq, 0, kD, 0, kD, kD, false);
-    const Tile wk = load_tile(L.wk, 0, kD, 0, kD, kD, true), wrk = load_tile(L.wrk, 0, kD, 0, kD, kD, false);
-    const Tile wo = load_tile(L.wo, 0, kD, 0, kD, kD, true);
-    const Buf wv = load_buf(L.wv, true, 2);
-    weight_words += kD;   // W_V counts as weights, streamed as activations (second copy = replica)
-    aux_words -= kD;
-
-    stage_ = pre + "norm1";
-    const Buf n = rmsnorm(pre + "norm1", x, L.c_norm1, 4, &xt);
-    *n1_out = n;
-    stage_ = pre + "q,k+rope";
-    const Buf q = rope_proj(pre + "q", n, wq, wrq, L.rq, 1, true, 0);
-    const Buf k = rope_proj(pre + "k", n, wk, wrk, L.rk, kHeads, true, 2);
-    // K tile: row (h, f) = k_f restricted to head h's superlanes
-    stage_ = pre + "K tile";
+// Run-time tile with row (h, f) = word f of src (or word 0 for every f if same_word) restricted to
+// head h's superlanes, the rest zero. One Gather per head, from src replica h.
+void LlamaCompiler::head_tile(const std::string& name, const Buf& src, const Tile& dst, bool same_word) {
     for (int h = 0; h < kHeads; ++h) {
-        const Buf map = alloc(Aux, false, 1, kT);
-        Pipe P = pipe(pre + "K tile h" + std::to_string(h), kT);
+        const Buf map = alloc(Aux, !dst.west, 1, kT);
+        Pipe P = pipe(name + " h" + std::to_string(h), kT);
         POp g;
-        const int gs = k.slices[U(h)];
+        const int gs = src.slices[U(h)];
         g.queue = q_mem_read(gs);
         g.ins.in.opcode = Opcode::MemGather;
         g.mk = MemKind::Gather;
         g.mem_g = gs;
         g.n = kT;
         g.kind = 'G';
-        g.label = "K gather";
+        g.label = "head gather";
         for (int f = 0; f < kT; ++f) {
             Vector v{};
             for (int s = 0; s < kSuperlanes; ++s) {
                 const bool mine = s / (kHeadDim / 16) == h;
-                const int a = mine ? k.base + f : k.bank * kBankWords;
+                const int a = mine ? src.base + (same_word ? 0 : f) : src.bank * kBankWords;
                 v[U(s * 16)] = static_cast<std::uint8_t>(a & 255);
                 v[U(s * 16 + 1)] = static_cast<std::uint8_t>(a >> 8);
                 g.gather.push_back(static_cast<std::uint16_t>(a));
@@ -529,9 +512,35 @@ Buf LlamaCompiler::attention(int l, const Buf& x, Buf* n1_out) {
         P.p.consume(gid, 0, em, 0, 1);
         const int e = P.p.add_edge(1);
         P.p.produce(gid, e, 0, 1);
-        wr_tile(P, e, kt, h * kT);   // k (west 0..11) -> tile (west 12..27): westward
+        wr_tile(P, e, dst, h * kT);
         place(P);
     }
+}
+
+Buf LlamaCompiler::attention(int l, const Buf& x, Buf* n1_out) {
+    const LayerW& L = net_.layers[U(l)];
+    const std::string pre = std::to_string(l) + ".";
+    // run-time tiles: X and V^T on the east side, K on the west side
+    const Tile xt = alloc_tile(true, false, 4), kt = alloc_tile(true, true), vt = alloc_tile(true, false);
+    const bool mxm_max = net_.softmax == Softmax::Mxm, sxm_max = net_.softmax == Softmax::Sxm;
+    Tile qt, mt;   // MXM-only softmax max: Q tile, broadcast tile
+    if (mxm_max) { qt = alloc_tile(true, true); mt = alloc_tile(true, true); }
+    const Tile wq = load_tile(L.wq, 0, kD, 0, kD, kD, true), wrq = load_tile(L.wrq, 0, kD, 0, kD, kD, false);
+    const Tile wk = load_tile(L.wk, 0, kD, 0, kD, kD, true), wrk = load_tile(L.wrk, 0, kD, 0, kD, kD, false);
+    const Tile wo = load_tile(L.wo, 0, kD, 0, kD, kD, true);
+    const Buf wv = load_buf(L.wv, true, 2);
+    weight_words += kD;   // W_V counts as weights, streamed as activations (second copy = replica)
+    aux_words -= kD;
+
+    stage_ = pre + "norm1";
+    const Buf n = rmsnorm(pre + "norm1", x, L.c_norm1, 4, &xt);
+    *n1_out = n;
+    stage_ = pre + "q,k+rope";
+    const Buf q = rope_proj(pre + "q", n, wq, wrq, L.rq, mxm_max ? kHeads : 1, true, 0);   // one replica per head for the Q tile
+    const Buf k = rope_proj(pre + "k", n, wk, wrk, L.rk, kHeads, true, 2);
+    // K tile: row (h, f) = k_f restricted to head h's superlanes
+    stage_ = pre + "K tile";
+    head_tile(pre + "K tile", k, kt, false);
     stage_ = pre + "V^T";
     for (int c = 0; c < 2; ++c) {
         Pipe P = pipe(pre + "V^T c" + std::to_string(c), kD / 2);
@@ -540,17 +549,46 @@ Buf LlamaCompiler::attention(int l, const Buf& x, Buf* n1_out) {
         wr_tile(P, m, vt, c * kD / 2);
         place(P);
     }
-    // Scores s = q.k + causal bias (int32) go to MEM for the exp pipeline, and into the max tree:
-    // three round trips to the SXMs leave each head's maximum in all 64 of its lanes.
-    Buf sm, mx, ehi, elo;
-    if (!net_.softmax_max) {   // the earlier softmax, no maximum: clip, exp, causal mask (cost comparison)
+    // Three softmax variants (Net::softmax): the MXM-only maximum, none, or the SXM maximum (else branch).
+    Buf sm, mx, mz, ehi, elo;
+    if (!sxm_max) {
+        if (mxm_max) {
+            // Softmax max without an SXM op. ABC(k_f) on the Q tile (row (h, t) = q_t on head h) gives the
+            // scores token-major: vector f, lane (h, t). The max over f is then lane-wise: quantize to int8
+            // on a 1/4 grid (f > t forced to -128), and reduce the 64 vectors with a VXM max tree. ABC of the
+            // one-hot word t (1 at (h, t) for every h) on a tile whose row (h, f) is the max word on head h
+            // brings m[(h, t)] back to every lane (h, f) of query t's score vector.
+            stage_ = pre + "softmax max";
+            head_tile(pre + "Q tile", q, qt, false);
+            mz = alloc(Dyn, true, 2, kT, {&q});
+            {
+                Pipe P = pipe(pre + "scores^T", kT);
+                int z = fx(P, Opcode::VxmMul, i2f(P, abc(P, qt, rd(P, k, kHeads - 1)), 4), -1, L.c_score);
+                z = fx(P, Opcode::VxmMul, z, -1, kMaxGrid);
+                z = fx(P, Opcode::VxmMin, z, i2f(P, rd(P, causal_t_), 1));
+                wr(P, f2i8(P, z), mz);
+                place(P);
+            }
+            for (int n = kT / 2; n >= 1; n /= 2) {
+                const Buf m2 = alloc(Dyn, true, n == 1 ? kHeads : 2, n, {&mz});
+                Pipe P = pipe(pre + "max tree " + std::to_string(n), n);
+                wr(P, vx(P, Opcode::VxmMax, rd(P, mz, 0, 0), 1, rd(P, mz, 1, n), 1, 1, 0), m2);
+                place(P);
+                mz = m2;
+            }
+            head_tile(pre + "max tile", mz, mt, true);
+        }
         stage_ = pre + "softmax";
         ehi = alloc(Dyn, true, 2, kT, {&q});
         elo = alloc(Dyn, true, 2, kT, {&q, &ehi});
         Pipe P = pipe(pre + "scores", kT);
         int s = i2f(P, abc(P, kt, rd(P, q)), 4);
         s = fx(P, Opcode::VxmMul, s, -1, L.c_score);
-        s = fx(P, Opcode::VxmMin, s, -1, kClip);
+        if (mxm_max) {
+            const int m = fx(P, Opcode::VxmMul, i2f(P, abc(P, mt, rd(P, onehot_)), 4), -1, -1.0f / kMaxGrid);
+            s = fx(P, Opcode::VxmAdd, s, m);
+        }
+        s = fx(P, Opcode::VxmMin, s, -1, mxm_max ? kClipGrid : kClip);
         s = fx(P, Opcode::VxmExp, s);
         s = fx(P, Opcode::VxmMul, s, -1, net_.c_exp);
         s = vx(P, Opcode::VxmConvert, s, 4, -1, 0, 4, 0, DataType::Fp32, DataType::Int32);
@@ -559,6 +597,8 @@ Buf LlamaCompiler::attention(int l, const Buf& x, Buf* n1_out) {
         wr(P, vx(P, Opcode::VxmConvert, e, 4, -1, 0, 1, 8), ehi);
         place(P);
     } else {
+        // Scores s = q.k + causal bias (int32) go to MEM for the exp pipeline, and into the max tree:
+        // three round trips to the SXMs leave each head's maximum in all 64 of its lanes.
         stage_ = pre + "scores+max";
         sm = alloc(Dyn, true, 4, kT, {&q});
         mx = alloc(Dyn, false, 4, kT);
@@ -616,7 +656,8 @@ Buf LlamaCompiler::attention(int l, const Buf& x, Buf* n1_out) {
     out_[pre + "q"] = q;
     out_[pre + "k"] = k;
     out_tile_[pre + "vt"] = vt;
-    if (net_.softmax_max) out_[pre + "smax"] = mx;
+    if (sxm_max) out_[pre + "smax"] = mx;
+    if (mxm_max) out_[pre + "mx"] = mz;
     out_[pre + "ehi"] = ehi;
     out_[pre + "elo"] = elo;
     out_[pre + "p"] = p;
@@ -680,23 +721,33 @@ void LlamaCompiler::compile(const std::vector<int>& tokens) {
     // cbias: -64 in the lanes of keys after the query (times 2^24 in the VXM = kMaskBias), else 0;
     // causal: the same mask as 1 / 0, for the softmax without the maximum
     Mat ones(U(kD * kD), 1), block(U(kD * kD), 0), cbias(U(kT * kD), 0), causal(U(kT * kD), 0), vmask(U(kD * kD), 0);
+    Mat causal_t(U(kT * kD), -128), onehot(U(kT * kD), 0);   // word f: (h, t) allowed if t >= f; word t: 1 at (h, t)
     for (int h = 0; h < kHeads; ++h) {
         for (int f = 0; f < kT; ++f)
             for (int i = 0; i < kT; ++i) block[U((h * kT + f) * kD + h * kT + i)] = 1;
         for (int t = 0; t < kT; ++t)
             for (int f = 0; f < kT; ++f) (f > t ? cbias : causal)[U(t * kD + h * kT + f)] = f > t ? -64 : 1;
+        for (int t = 0; t < kT; ++t) {
+            for (int f = 0; f <= t; ++f) causal_t[U(f * kD + h * kT + t)] = 127;
+            onehot[U(t * kD + h * kT + t)] = 1;
+        }
         for (int d = 0; d < kHeadDim; ++d)
             for (int f = 0; f < kT; ++f) vmask[U((h * kHeadDim + d) * kD + h * kT + f)] = 1;
     }
     ones_ = load_tile(ones, 0, kD, 0, kD, kD, true);
     block_ = load_tile(block, 0, kD, 0, kD, kD, false);
-    if (net_.softmax_max) cbias_ = load_buf(cbias, true, 1);
+    const bool sxm_max = net_.softmax == Softmax::Sxm;
+    if (sxm_max) cbias_ = load_buf(cbias, true, 1);
     else causal_ = load_buf(causal, true, 1);
+    if (net_.softmax == Softmax::Mxm) {
+        causal_t_ = load_buf(causal_t, false, 1);
+        onehot_ = load_buf(onehot, true, 1);
+    }
     // Select codes for a head rotation by w: 2 (South-shifted) where f + w stays in the head, else
     // 1 (North-shifted by 64 - w). One word each, every word in its own slice.
     rot_w_.reserve(kRot.size());
     rot_e_.reserve(2 * kRot.size());
-    for (std::size_t j = 0; net_.softmax_max && j < kRot.size(); ++j)
+    for (std::size_t j = 0; sxm_max && j < kRot.size(); ++j)
         for (int mult : {1, 2, 3}) {   // w on the West SXM, 2w and 3w on the East one
             std::vector<Buf>& dst = mult == 1 ? rot_w_ : rot_e_;
             std::vector<const Buf*> avoid;
@@ -780,6 +831,14 @@ std::string LlamaCompiler::compare(const Golden& G, Simulator& s, int* checked) 
                 }
             ++*checked;
             if (diff) bad += pre + "smax (" + std::to_string(diff) + ") ";
+        }
+        if (out_.count(pre + "mx")) {   // MXM-only maximum: one int8 word, lane (h, t)
+            const Buf& b = out_.at(pre + "mx");
+            diff = 0;
+            for (int g : b.slices)
+                for (int i = 0; i < kD; ++i) diff += static_cast<std::int8_t>(s.mem(g)[U(b.base)][U(i)]) != T.mx[U(i)];
+            ++*checked;
+            if (diff) bad += pre + "mx (" + std::to_string(diff) + ") ";
         }
         cmp(pre + "ehi", T.ehi, kD, 0);
         cmp(pre + "elo", T.elo, kD, 0);

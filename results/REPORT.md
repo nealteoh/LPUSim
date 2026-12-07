@@ -148,12 +148,15 @@ A 2-layer Llama-style decoder (d_model 320, 5 heads x 64, FFN 960, vocab 640, ra
 
 The softmax subtracts each head's largest score before exp. A head's 64 scores lie across 64 lanes of one vector, so this maximum is a cross-lane step, which the VXM and MXM cannot do: it is the one place the model needs the SXM. The SXM rotates the scores inside each head's lanes (a South shift and a North shift of the same vector, combined by Select, as in the paper's Fig. 8), and the VXM takes the max of the rotated and unrotated copies. Rotations by w, 2w and 3w for w = 1, 4, 16 put the head's maximum in all 64 lanes after 3 round trips between the VXM and the two SXMs.
 
-| softmax | cycles | logit cosine vs fp32 | top-1 agreement vs fp32 |
-|---|---:|---:|---:|
-| with per-head max (SXM) | 6,374 | 0.9987 | 0.938 |
-| no max, scores clipped at 8 | 5,507 | 0.9987 | 0.922 |
+| softmax (`llama --softmax`) | cycles | vs no max | ABC issues | logit cosine vs fp32 | top-1 agreement vs fp32 |
+|---|---:|---:|---:|---:|---:|
+| max on the SXM, exact (default) (`sxm`) | 6,374 | +867 (15.7%) | 3,712 | 0.9987 | 0.938 |
+| max without the SXM, 1/4 grid (`mxm`) | 6,453 | +946 (17.2%) | 3,968 | 0.9987 | 0.922 |
+| no max, scores clipped at 8 (`none`) | 5,507 |  | 3,712 | 0.9987 | 0.922 |
 
-The maximum costs **867 cycles (15.7%)**, 434 per layer. Most of that is distance, not SXM work: the scores pipeline is 470 cycles deep, of which 378 are stream-register hops (each round trip crosses a whole hemisphere twice) and 63 are SXM latency. The run without the maximum clips scores at 8 instead; it is kept only for this comparison (`llama --no-softmax-max`).
+All three are bit-exact against their own integer reference. The second row is the alternative that needs no SXM: a second score pass on a Q tile makes the scores token-major, so the max over keys becomes a lane-wise VXM max tree, and one more ABC broadcasts it back. It rounds the max to a 1/4 grid (int8), costs 128 more ABCs per layer and is 79 cycles slower than the SXM version here. Its advantage is that it does not depend on any assumed SXM timing.
+
+The maximum costs **867 cycles (15.7%)**, 434 per layer. Most of that is distance, not SXM work: the scores pipeline is 470 cycles deep, of which 378 are stream-register hops (each round trip crosses a whole hemisphere twice) and 63 are SXM latency. The run without the maximum clips scores at 8 instead; it is kept only for this comparison.
 
 SXM timing is not in the paper, so it is assumed [A]: a lane shift takes 20 cycles (it moves data between superlanes, which run one cycle apart, the same reasoning as the MXM's 20) and Select takes 1. The sweep below shows how much those choices matter. All seven SXM instructions of Table I run in the simulator and are unit-tested (`src/tests.cpp`, test 9); the model uses shift and select only. ResNet's max pool does not use the SXM: in our layout every pixel is its own MEM word, so each of the 9 taps is the same lanes of a different word and nothing has to move across lanes. The paper's max pool (Fig. 11) needs Transpose16 and Rotate because its layout keeps a spatial dimension inside the word.
 

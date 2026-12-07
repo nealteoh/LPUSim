@@ -6,9 +6,14 @@
 //      scores  ABC(q_t) on K tile:  y[(h,f)] = q_t,h . k_f,h   (K row masked to head h by a Gather)
 //      V^T     ABC(W_V row d) on X tile (row (h,f) = x_f): y[(h,f)] = V[f][d], masked to d's head
 //      A.V     ABC(p_t) on the V^T tile
+//      max     (Softmax::Mxm only) ABC(k_f) on Q tile (row (h,t) = q_t on head h): scores token-major,
+//              so the softmax max over keys is a lane-wise VXM max tree; ABC(one-hot t) on a tile of
+//              the max word broadcasts it back to query t's score lanes
 //  * lane sums (RMSNorm, softmax) are ABCs on an all-ones tile, two int8 digits at a time
 //    (value = 256 hi + lo; lo is byte plane 0 of the int32 edge).
-//  * the softmax maximum is the one cross-lane step that is not a sum, so it uses the SXM: the 64
+//  * the softmax maximum is the one cross-lane step that is not a sum. Softmax::Sxm (the default)
+//    does it on the SXM, exactly; Softmax::Mxm above avoids the SXM with a second score pass and a
+//    max on a 1/4 grid. On the SXM: the 64
 //    scores of a head are rotated inside the head's lanes (South shift + North shift + Select,
 //    Fig. 8) and max'ed with the unrotated vector in the VXM. Rotations by w, 2w and 3w lanes for
 //    w = 1, 4, 16 (w on the West SXM next to the unrotated copy, 2w and 3w on the East SXM) leave
@@ -105,6 +110,7 @@ private:
                const Buf* res, int copies, bool west, int pref);
     Buf rope_proj(const std::string& name, const Buf& n, const Tile& w, const Tile& wr2, const Requant& r, int copies,
                   bool west, int pref);
+    void head_tile(const std::string& name, const Buf& src, const Tile& dst, bool same_word);
     Buf attention(int l, const Buf& x, Buf* n1);
     Buf swiglu(int l, const Buf& x1);
 
@@ -118,7 +124,7 @@ private:
     int next_tile_ = 0, flip_ = 0;
     std::map<int, Tile> tiles_;
     Tile ones_, block_;
-    Buf x_, cbias_, causal_, vmask_, cos_, sin_;
+    Buf x_, cbias_, causal_, causal_t_, onehot_, vmask_, cos_, sin_;
     std::vector<Buf> rot_w_, rot_e_;        // Select codes of the head rotations, West / East SXM
     std::map<std::string, Buf> out_;        // name -> buffer for compare()
     std::map<std::string, Tile> out_tile_;

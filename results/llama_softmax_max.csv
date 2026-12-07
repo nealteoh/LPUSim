@@ -1,3 +1,4 @@
-softmax,cycles,logit_cosine_vs_fp32,top1_agreement_vs_fp32
-with per-head max (SXM),6374,0.9987,0.938
-"no max, scores clipped at 8",5507,0.9987,0.922
+softmax,mode,cycles,abc,logit_cosine_vs_fp32,top1_agreement_vs_fp32
+"max on the SXM, exact (default)",sxm,6374,3712,0.9987,0.938
+"max without the SXM, 1/4 grid",mxm,6453,3968,0.9987,0.922
+"no max, scores clipped at 8",none,5507,3712,0.9987,0.922

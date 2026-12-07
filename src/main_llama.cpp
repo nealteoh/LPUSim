@@ -3,9 +3,11 @@
 // issues per unit, and the depth of its longest instruction chain split into unit latency and wire
 // hops (StageStat in llama.h).
 //   llama [--layers N] [--seed S] [--tokens S] [--latency csv] [--lat name=d_func] [--sxm-hops n] [--csv stages.csv] [--activity act.csv]
-//         [--no-softmax-max]
+//         [--softmax sxm|mxm|none]
 // --tokens runs a different prompt seed than the one used for calibration.
-// --no-softmax-max runs the softmax without the per-head maximum (no SXM), to measure what the maximum costs.
+// --softmax picks how the softmax gets its per-head maximum: sxm (default) = SXM lane shifts + Select,
+// exact; mxm = no SXM, a second score pass on a Q tile and a max on a 1/4 grid; none = no maximum,
+// scores clipped at 8 (the baseline both are measured against).
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,7 +24,7 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int layers = 2, seed = 1, tok = -1;
     bool brk = false;   // --break: flip one bit of every word in one weight slice; must end in MISMATCH
-    bool smax = true;
+    Softmax smax = Softmax::Sxm;
     std::string csv = "../planning/instruction-timing-table.csv", out, act_csv;
     int hops = -1;
     std::vector<std::pair<std::string, int>> over;
@@ -33,7 +35,13 @@ int main(int argc, char** argv) {
         else if (val("--tokens")) tok = std::atoi(argv[++i]);
         else if (val("--latency")) csv = argv[++i];
         else if (!std::strcmp(argv[i], "--break")) brk = true;
-        else if (!std::strcmp(argv[i], "--no-softmax-max")) smax = false;
+        else if (val("--softmax")) {
+            const std::string m = argv[++i];
+            if (m == "sxm") smax = Softmax::Sxm;
+            else if (m == "mxm") smax = Softmax::Mxm;
+            else if (m == "none") smax = Softmax::None;
+            else { std::fprintf(stderr, "--softmax wants sxm, mxm or none\n"); return 2; }
+        }
         else if (val("--activity")) act_csv = argv[++i];
         else if (val("--sxm-hops")) hops = std::atoi(argv[++i]);
         else if (val("--csv")) out = argv[++i];
@@ -46,7 +54,7 @@ int main(int argc, char** argv) {
     }
     try {
         Net net = build(layers, static_cast<unsigned>(seed));
-        net.softmax_max = smax;
+        net.softmax = smax;
         std::vector<int> tokens = random_tokens(static_cast<unsigned>(seed) + 50);
         Golden gold = golden(net, tokens, true);
         if (tok >= 0) {

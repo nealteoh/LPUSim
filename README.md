@@ -96,6 +96,10 @@ runs in 6,374 cycles and matches its integer reference bit for bit (`make llama`
   the scores inside each head's 64 lanes, and the VXM takes the max. It costs 867 cycles (15.7%;
   5,507 without it), mostly stream-register distance: three round trips between the VXM and the SXMs.
   SXM latencies are assumed [A] (lane shift 20 cycles, Select 1); doubling the shift costs 1.9%.
+  `llama --softmax mxm` is the alternative with no SXM (a second score pass on a Q tile, max on a
+  1/4 grid): 6,453 cycles and 128 more ABCs per layer, but no assumed SXM timing.
+* **PyTorch reference.** `make ref` runs Hugging Face's LlamaForCausalLM with the toy config and
+  writes per-token logits and the KV cache to `results/llama_ref.npz` (needs torch, transformers).
 * **Timing breakdown.** `results/REPORT.md` has cycles, instruction counts and pipeline depth per
   operator. Attention is 63% of a layer, the MLP 21%, the RMSNorms 16%. 79% of pipeline depth is
   stream-register hops: with 64 vectors per operator the run is limited by distance, not by the MXM.

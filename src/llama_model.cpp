@@ -165,12 +165,13 @@ std::vector<float> float_run(const Net& N, const std::vector<int>& tok) {
         std::vector<float> a(U(kT * kD), 0.0f);
         for (int h = 0; h < kHeads; ++h)
             for (int t = 0; t < kT; ++t) {
-                float w[kT], sum = 0;
+                float w[kT], sum = 0, mx = -INFINITY;
                 for (int f = 0; f <= t; ++f) {
                     float s = 0;
                     for (int i = 0; i < 64; ++i) s += q[U(t * kD + h * 64 + i)] * k[U(f * kD + h * 64 + i)];
-                    sum += w[f] = std::exp(s / 8.0f);
+                    mx = std::max(mx, w[f] = s / 8.0f);
                 }
+                for (int f = 0; f <= t; ++f) sum += w[f] = std::exp(w[f] - mx);
                 for (int f = 0; f <= t; ++f)
                     for (int i = 0; i < 64; ++i) a[U(t * kD + h * 64 + i)] += w[f] / sum * v[U(f * kD + h * 64 + i)];
             }
@@ -236,7 +237,8 @@ Golden golden(Net& N, const std::vector<int>& tok, bool calib) {
         for (int i = 0; i < kD; ++i) at(x, t, i, kD) = static_cast<std::int8_t>(at(N.embed, tok[U(t)], i, kD));
     G.x0 = x;
     float sx = N.s_embed;
-    N.c_exp = N.softmax_max ? kExpScale : kExpScale / std::exp(kClip);
+    const bool sxm = N.softmax == Softmax::Sxm, mxm = N.softmax == Softmax::Mxm;
+    N.c_exp = sxm ? kExpScale : kExpScale / std::exp(mxm ? kClipGrid : kClip);
     for (LayerW& L : N.layers) {
         LayerTrace T;
         float sn;
@@ -263,18 +265,26 @@ Golden golden(Net& N, const std::vector<int>& tok, bool calib) {
         T.elo.resize(U(kT * kD));
         T.p.resize(U(kT * kD));
         T.smax.resize(U(kT * kD));
+        T.mx.assign(U(kD), 0);
         std::vector<I64> acc(U(kT * kD), 0);
         for (int t = 0; t < kT; ++t)
             for (int h = 0; h < kHeads; ++h) {
                 std::int32_t s[kT], e[kT], sum = 0, mx = INT32_MIN;
                 for (int f = 0; f < kT; ++f) {
-                    s[f] = N.softmax_max && f > t ? kMaskBias : 0;
+                    s[f] = sxm && f > t ? kMaskBias : 0;
                     for (int i = 0; i < kHeadDim; ++i) s[f] += at(T.q, t, h * kHeadDim + i, kD) * at(T.k, f, h * kHeadDim + i, kD);
                     mx = std::max(mx, s[f]);
                 }
+                int m = -128;   // Mxm: the max over the keys up to the query, on the 1/4 grid
+                for (int f = 0; mxm && f <= t; ++f) m = std::max(m, int(f2i8(static_cast<float>(s[f]) * L.c_score * kMaxGrid)));
+                if (mxm) T.mx[U(h * kT + t)] = static_cast<std::int8_t>(m);
+                const float neg_m = static_cast<float>(m) * (-1.0f / kMaxGrid);
                 for (int f = 0; f < kT; ++f) {
                     T.smax[U(t * kD + h * kT + f)] = mx;
-                    if (N.softmax_max) {
+                    if (mxm) {
+                        e[f] = static_cast<std::int32_t>(std::nearbyint(std::exp(std::min(static_cast<float>(s[f]) * L.c_score + neg_m, kClipGrid)) * N.c_exp));
+                        if (f > t) e[f] = 0;
+                    } else if (sxm) {
                         e[f] = static_cast<std::int32_t>(std::nearbyint(std::exp(static_cast<float>(s[f] - mx) * L.c_score) * N.c_exp));
                         if (f > t && e[f] != 0) throw std::runtime_error("softmax: a masked score did not underflow to 0");
                     } else {

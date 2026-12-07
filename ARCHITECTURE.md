@@ -186,7 +186,17 @@ The golden model defines every rounding; the run must match all intermediates an
   North shift by 64 - w of the same vector, combined by Select; the unrotated copy goes through
   the other shifter set with shift 0 so all copies return to the VXM in the same cycle. w runs on
   the West SXM and 2w, 3w on the East one. After three round trips every lane holds its head's
-  maximum, which is written to MEM and subtracted in the exp pipeline. `--no-softmax-max` runs the
-  earlier softmax (scores clipped at 8, no SXM) to measure the cost.
+  maximum, which is written to MEM and subtracted in the exp pipeline (`--softmax sxm`, the default).
+* `--softmax mxm` gets the maximum with no SXM op. A second score pass, ABC(k_f) on a Q tile
+  (row (h, t) = q_t on head h), gives the scores token-major: vector f, lane (h, t). The max over keys
+  is then lane-wise: each scaled score is rounded to int8 on a 1/4 grid (keys f > t forced to -128),
+  and a VXM max tree reduces the 64 vectors to one word m. ABC(one-hot t) on a tile whose row (h, f)
+  is m on head h brings m[(h, t)] back to every lane of query t's scores, and the VXM computes
+  `exp(min(z - m/4, 1/8))`. The max is exact to 1/8 (the grid), which is enough: softmax does not
+  depend on the shift, only the fixed point does, and the largest e of every row is now about
+  c_exp = 32,639 / e^(1/8). The int8 grid covers row maxima in [-32, 31.75]; the toy's lie in
+  [2, 7]. Cost: about 470 cycles and 128 ABCs per layer (2 layers: 6,453 cycles; 5,507 with no max).
+* `--softmax none` is the earlier softmax (scores clipped at 8, no maximum), the baseline both
+  variants are measured against.
 * `llama` prints the timing breakdown per stage: window, cycles added to the end time, instruction
   issues per unit, and the depth of the deepest pipeline split into unit latency and SR hops.

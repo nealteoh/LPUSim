@@ -5,8 +5,8 @@
 
 Writes results/llama_stages.csv (the timing breakdown: cycles, instruction issues per unit and
 pipeline depth per stage), llama_activity.csv (baseline run), llama_layers.csv (1, 2, 4, 8 layers),
-llama_softmax_max.csv (the softmax with and without the per-head maximum, i.e. what the SXM step
-costs) and llama_sensitivity.csv (each assumed [A] latency halved and doubled alone, same columns
+llama_softmax_max.csv (the three softmax variants: maximum on the SXM, maximum without the SXM,
+no maximum) and llama_sensitivity.csv (each assumed [A] latency halved and doubled alone, same columns
 as latency_sensitivity.csv). Exits non-zero if any run has a violation or is not bit-exact.
 """
 import argparse
@@ -56,12 +56,14 @@ def main():
 
     base_flags = ("--csv", os.path.join(a.results, "llama_stages.csv"),
                   "--activity", os.path.join(a.results, "llama_activity.csv"))
-    base, _ = run(*base_flags)
+    base, base_abc = run(*base_flags)
     write("llama_layers.csv", "layers,cycles,abc", [[n, *run("--layers", str(n))] for n in (1, 2, 4, 8)])
-    nomax, _ = run("--no-softmax-max")
-    write("llama_softmax_max.csv", "softmax,cycles,logit_cosine_vs_fp32,top1_agreement_vs_fp32",
-          [["with per-head max (SXM)", base, *quality[base_flags]],
-           ["no max, scores clipped at 8", nomax, *quality[("--no-softmax-max",)]]])
+    mxm, mxm_abc = run("--softmax", "mxm")
+    nomax, _ = run("--softmax", "none")
+    write("llama_softmax_max.csv", "softmax,mode,cycles,abc,logit_cosine_vs_fp32,top1_agreement_vs_fp32",
+          [["max on the SXM, exact (default)", "sxm", base, base_abc, *quality[base_flags]],
+           ["max without the SXM, 1/4 grid", "mxm", mxm, mxm_abc, *quality[("--softmax", "mxm")]],
+           ["no max, scores clipped at 8", "none", nomax, base_abc, *quality[("--softmax", "none")]]])
 
     with open(os.path.join(ROOT, "src", "lpusim.h"), encoding="utf-8") as f:
         src = f.read()
