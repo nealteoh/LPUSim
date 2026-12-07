@@ -28,10 +28,12 @@ Floorplan::Floorplan(int sxm_hops_) : sxm_hops(sxm_hops_) {
     p += sxm_hops;                                   // SXM_E
     mxm_east_pos = p++;
     num_positions = p;
-    // The 14 SXM IQs of a side are spread over the SXM's sxm_hops positions, west to east [A].
+    // The 14 SXM IQs of a side sit at one position per unit group, shifters next to the MEM [A]
+    // (sxm_group in lpusim.h). West IQ k holds role 13 - k, so both sides mirror each other.
     for (int k = 0; k < kSxmIqsPerHem; ++k) {
-        sxm_pos[static_cast<std::size_t>(k)] = sxm_w0 + k * sxm_hops / kSxmIqsPerHem;
-        sxm_pos[static_cast<std::size_t>(kSxmIqsPerHem + k)] = sxm_e0 + k * sxm_hops / kSxmIqsPerHem;
+        const int off_w = sxm_group(kSxmIqsPerHem - 1 - k) * sxm_hops / 4, off_e = sxm_group(k) * sxm_hops / 4;
+        sxm_pos[static_cast<std::size_t>(k)] = sxm_w0 + std::max(sxm_hops - 1, 0) - off_w;
+        sxm_pos[static_cast<std::size_t>(kSxmIqsPerHem + k)] = sxm_e0 + off_e;
     }
 }
 
@@ -91,7 +93,12 @@ std::string Floorplan::iq_name(int iq) const {
             std::snprintf(buf, sizeof buf, "MXM_%c%d.%s", plane_west(p) ? 'W' : 'E', p % 2, role[q_mxm_role(q)]);
             break;
         }
-        case IqKind::Sxm: std::snprintf(buf, sizeof buf, "SXM_%c%d", q_sxm_west(q) ? 'W' : 'E', q_sxm_index(q)); break;
+        case IqKind::Sxm: {
+            static const char* role[] = {"north_a", "north_b", "south_a", "south_b", "select_a", "select_b", "permute",
+                                         "distribute", "transpose_a", "transpose_b", "rotate", "spare11", "spare12", "spare13"};
+            std::snprintf(buf, sizeof buf, "SXM_%c.%s", q_sxm_west(q) ? 'W' : 'E', role[q_sxm_role(q)]);
+            break;
+        }
     }
     return buf;
 }
@@ -167,6 +174,12 @@ bool LatencyTable::load_csv(const std::string& path, std::string* log) {
         {"MXM", "IW (from LW buffer)", nullptr, &mxm_iw},
         {"MXM", "IW wait after last ABC (drain)", nullptr, &mxm_drain},
         {"MXM", "ABC (matmul)", "int8", &mxm_abc},
+        {"SXM", "Shift up N", nullptr, &sxm_shift},   // North and South share one value (see lpusim.h)
+        {"SXM", "Select", nullptr, &sxm_select},
+        {"SXM", "Permute map", nullptr, &sxm_permute},
+        {"SXM", "Distribute map", nullptr, &sxm_distribute},
+        {"SXM", "Rotate 3x3", nullptr, &sxm_rotate},
+        {"SXM", "Transpose sg16", nullptr, &sxm_transpose},
     };
     std::string line;
     std::getline(f, line);   // header
@@ -207,6 +220,13 @@ const Lat& LatencyTable::of(Opcode op) const {
         case Opcode::MxmLoadWeights: return mxm_lw;
         case Opcode::MxmInstallWeights: return mxm_iw;
         case Opcode::MxmActivate: return mxm_abc;
+        case Opcode::SxmShiftNorth:
+        case Opcode::SxmShiftSouth: return sxm_shift;
+        case Opcode::SxmSelect: return sxm_select;
+        case Opcode::SxmPermute: return sxm_permute;
+        case Opcode::SxmDistribute: return sxm_distribute;
+        case Opcode::SxmRotate: return sxm_rotate;
+        case Opcode::SxmTranspose: return sxm_transpose;
         case Opcode::Ifetch: return icu_ifetch;
         default: break;
     }
@@ -216,7 +236,8 @@ const Lat& LatencyTable::of(Opcode op) const {
 const Lat& LatencyTable::of(const Instruction& in) const {
     const bool fp = in.dtype == DataType::Fp32 || in.dst_dtype == DataType::Fp32;
     switch (in.opcode) {
-        case Opcode::VxmAdd: return fp ? vxm_fp_add : vxm_add;
+        case Opcode::VxmAdd:
+        case Opcode::VxmSub: return fp ? vxm_fp_add : vxm_add;
         case Opcode::VxmMul: return fp ? vxm_fp_mul : vxm_mul;
         case Opcode::VxmMax: return fp ? vxm_fp_minmax : vxm_max;
         case Opcode::VxmMin: return fp ? vxm_fp_minmax : vxm_max;
@@ -236,6 +257,8 @@ Lat* LatencyTable::find(const std::string& name) {
         {"mxm_iw", &mxm_iw},           {"mxm_abc", &mxm_abc},     {"mxm_drain", &mxm_drain},
         {"vxm_fp_add", &vxm_fp_add},   {"vxm_fp_mul", &vxm_fp_mul}, {"vxm_fp_minmax", &vxm_fp_minmax},
         {"vxm_fp_cvt", &vxm_fp_cvt},   {"vxm_fp_func", &vxm_fp_func},
+        {"sxm_shift", &sxm_shift},     {"sxm_select", &sxm_select}, {"sxm_permute", &sxm_permute},
+        {"sxm_distribute", &sxm_distribute}, {"sxm_rotate", &sxm_rotate}, {"sxm_transpose", &sxm_transpose},
     };
     for (const auto& [n, L] : table)
         if (name == n) return L;
@@ -261,6 +284,12 @@ void LatencyTable::dump_csv(const std::string& path) const {
     row("MXM IW (buffer)", mxm_iw);
     row("MXM drain (last ABC -> IW)", mxm_drain);
     row("MXM ABC", mxm_abc);
+    row("SXM shift (North / South)", sxm_shift);
+    row("SXM select", sxm_select);
+    row("SXM permute", sxm_permute);
+    row("SXM distribute", sxm_distribute);
+    row("SXM rotate", sxm_rotate);
+    row("SXM transpose", sxm_transpose);
     f << "Sync preamble," << sync_cycles << ",,,P,p.152\n";
     f << "Superlane stagger," << stagger << ",,,P,Fig. 6\n";
 }
@@ -368,7 +397,10 @@ Simulator::Simulator(const Floorplan& fp, const LatencyTable& lat)
       iq_cycle_(kNumIQs, -1),
       iq_r_(kNumIQs, 0),
       iq_w_(kNumIQs, 0),
-      iq_n_(kNumIQs, 0) {
+      iq_n_(kNumIQs, 0),
+      sel_prior_(2 * kSxmIqsPerHem) {
+    for (auto& p : sel_prior_)
+        for (auto& v : p) v.fill(0);
     for (auto& m : mem_)
         for (auto& w : m) w.fill(0);
 }
@@ -450,6 +482,7 @@ void Simulator::exec_vxm(std::int64_t cycle, int q, const SimInstr& si, int r) {
             const float x = flt(a[i]), z = flt(b[i]);
             switch (in.opcode) {
                 case Opcode::VxmAdd: y[i] = bits(x + z); break;
+                case Opcode::VxmSub: y[i] = bits(x - z); break;
                 case Opcode::VxmMul: y[i] = bits(x * z); break;
                 case Opcode::VxmMax: y[i] = bits(std::max(x, z)); break;
                 case Opcode::VxmMin: y[i] = bits(std::min(x, z)); break;
@@ -477,6 +510,12 @@ void Simulator::exec_vxm(std::int64_t cycle, int q, const SimInstr& si, int r) {
             fetch(1, b);
             for (int i = 0; i < kLanes; ++i)
                 y[i] = static_cast<std::int32_t>(static_cast<std::uint32_t>(a[i]) + static_cast<std::uint32_t>(b[i]));
+            break;
+        case Opcode::VxmSub:
+            fetch(0, a);
+            fetch(1, b);
+            for (int i = 0; i < kLanes; ++i)
+                y[i] = static_cast<std::int32_t>(static_cast<std::uint32_t>(a[i]) - static_cast<std::uint32_t>(b[i]));
             break;
         case Opcode::VxmMul:
             fetch(0, a);
@@ -540,7 +579,132 @@ bool Simulator::legal(int q, Opcode op) const {
             default: return op == Opcode::MxmActivate || op == Opcode::MxmAccumulate;
         }
     }
-    return op >= Opcode::SxmShiftNorth && op <= Opcode::SxmTranspose;
+    switch (q_sxm_role(q)) {   // one IQ per SXM unit [Ours]
+        case kSxmNorthA: case kSxmNorthB: return op == Opcode::SxmShiftNorth;
+        case kSxmSouthA: case kSxmSouthB: return op == Opcode::SxmShiftSouth;
+        case kSxmSelA: case kSxmSelB: return op == Opcode::SxmSelect;
+        case kSxmPerm: return op == Opcode::SxmPermute;
+        case kSxmDist: return op == Opcode::SxmDistribute;
+        case kSxmTransA: case kSxmTransB: return op == Opcode::SxmTranspose;
+        case kSxmRot: return op == Opcode::SxmRotate;
+        default: return false;
+    }
+}
+
+// SXM [P] p.153, Table I, Fig. 8. Every op works on whole vectors (all 20 superlanes at once, like
+// the rest of the simulator); operands of width w are w byte streams moved the same way, so an
+// int32 value (SG4) stays one value per lane.
+//   shift North N   out[i] = in[i - N], zero below lane N           (Fig. 8)
+//   shift South N   out[i] = in[i + N], zero above lane 319 - N
+//   select          per lane, the selection stream picks 0 = src[0] (unshifted), 1 = src[1] (North),
+//                   2 = src[2] (South), 3 = this unit's previous output; no selection stream = all 0
+//   permute         out[map[i]] = in[i], map is a bijection on the 320 lanes
+//   distribute      out[16 t + j] = in[16 t + map[j]] or 0, the same 16-lane map in every superlane
+//   transpose       16 streams in, 16 out: out stream s, lane 16 t + j = in stream j, lane 16 t + s
+//   rotate n        [A: the paper only says "all possible rotations"] the first n*n lanes of every
+//                   superlane hold an n x n block, row-major; output stream k = that block rolled by
+//                   (k / n) rows and (k % n) columns; the other lanes are zero
+void Simulator::exec_sxm(std::int64_t cycle, int q, const SimInstr& si, int r) {
+    const Instruction& in = si.in;
+    const int d = lat_.of(in).d_func, pos = fp_.queue_pos(q);
+    const Tag tag{si.out_edge, si.out_idx0 + static_cast<std::uint32_t>(r)};
+    act.bump(act.sxm, cycle);
+    auto out = [&](int stream, const Vector& v) { emit(cycle + d - 1, pos, in.dst.dir, in.dst.base + stream, v, tag); };
+    const int w = in.src[0].width;
+    switch (in.opcode) {
+        case Opcode::SxmShiftNorth:
+        case Opcode::SxmShiftSouth: {
+            const int n = in.imm;
+            if (n < 0 || n > kLanes) { violation(cycle, q, "shift amount out of range"); return; }
+            for (int b = 0; b < w; ++b) {
+                const Vector* v = operand(cycle, q, si, 0, b, r);
+                Vector y{};
+                if (in.opcode == Opcode::SxmShiftNorth) std::copy(v->begin(), v->end() - n, y.begin() + n);
+                else std::copy(v->begin() + n, v->end(), y.begin());
+                out(b, y);
+            }
+            return;
+        }
+        case Opcode::SxmSelect: {
+            const Vector* sel = in.src[3].used() ? operand(cycle, q, si, 3, 0, r) : nullptr;
+            auto& prior = sel_prior_[static_cast<std::size_t>(q - kQSxmBase)];
+            bool open = false;
+            for (int b = 0; b < in.dst.width; ++b) {
+                const Vector* s[3];
+                for (int k = 0; k < 3; ++k) s[k] = in.src[static_cast<std::size_t>(k)].used() ? operand(cycle, q, si, k, b, r) : nullptr;
+                Vector y;
+                for (int i = 0; i < kLanes; ++i) {
+                    const int c = sel ? (*sel)[static_cast<std::size_t>(i)] & 3 : 0;
+                    if (c == 3) y[static_cast<std::size_t>(i)] = prior[static_cast<std::size_t>(b)][static_cast<std::size_t>(i)];
+                    else if (!s[c]) { open = true; y[static_cast<std::size_t>(i)] = 0; }
+                    else y[static_cast<std::size_t>(i)] = (*s[c])[static_cast<std::size_t>(i)];
+                }
+                prior[static_cast<std::size_t>(b)] = y;
+                out(b, y);
+            }
+            if (open) violation(cycle, q, "Select picks an operand that is not connected");
+            return;
+        }
+        case Opcode::SxmPermute: {
+            if (in.map_id >= permute_maps.size()) { violation(cycle, q, "permute map not programmed"); return; }
+            const auto& map = permute_maps[in.map_id];
+            std::array<bool, kLanes> hit{};
+            for (int i = 0; i < kLanes; ++i) {
+                if (map[static_cast<std::size_t>(i)] >= kLanes || hit[map[static_cast<std::size_t>(i)]]) { violation(cycle, q, "permute map is not a bijection"); return; }
+                hit[map[static_cast<std::size_t>(i)]] = true;
+            }
+            for (int b = 0; b < w; ++b) {
+                const Vector* v = operand(cycle, q, si, 0, b, r);
+                Vector y;
+                for (int i = 0; i < kLanes; ++i) y[map[static_cast<std::size_t>(i)]] = (*v)[static_cast<std::size_t>(i)];
+                out(b, y);
+            }
+            return;
+        }
+        case Opcode::SxmDistribute: {
+            if (in.map_id >= distribute_maps.size()) { violation(cycle, q, "distribute map not programmed"); return; }
+            const auto& map = distribute_maps[in.map_id];
+            for (int b = 0; b < w; ++b) {
+                const Vector* v = operand(cycle, q, si, 0, b, r);
+                Vector y{};
+                for (int t = 0; t < kSuperlanes; ++t)
+                    for (int j = 0; j < 16; ++j)
+                        if (map[static_cast<std::size_t>(j)] >= 0 && map[static_cast<std::size_t>(j)] < 16)
+                            y[static_cast<std::size_t>(16 * t + j)] = (*v)[static_cast<std::size_t>(16 * t + map[static_cast<std::size_t>(j)])];
+                out(b, y);
+            }
+            return;
+        }
+        case Opcode::SxmTranspose: {
+            if (w != 16 || in.dst.width != 16) { violation(cycle, q, "transpose needs 16 streams in and out"); return; }
+            const Vector* v[16];
+            for (int s = 0; s < 16; ++s) v[s] = operand(cycle, q, si, 0, s, r);
+            for (int s = 0; s < 16; ++s) {
+                Vector y;
+                for (int t = 0; t < kSuperlanes; ++t)
+                    for (int j = 0; j < 16; ++j) y[static_cast<std::size_t>(16 * t + j)] = (*v[j])[static_cast<std::size_t>(16 * t + s)];
+                out(s, y);
+            }
+            return;
+        }
+        case Opcode::SxmRotate: {
+            const int n = in.imm;
+            if ((n != 3 && n != 4) || in.dst.width != n * n) { violation(cycle, q, "rotate needs n = 3 or 4 and n*n output streams"); return; }
+            const Vector* v = operand(cycle, q, si, 0, 0, r);
+            for (int k = 0; k < n * n; ++k) {
+                Vector y{};
+                for (int t = 0; t < kSuperlanes; ++t)
+                    for (int a = 0; a < n; ++a)
+                        for (int b = 0; b < n; ++b)
+                            y[static_cast<std::size_t>(16 * t + a * n + b)] =
+                                (*v)[static_cast<std::size_t>(16 * t + ((a + k / n) % n) * n + (b + k % n) % n)];
+                out(k, y);
+            }
+            return;
+        }
+        default: break;
+    }
+    violation(cycle, q, "opcode not executable on the SXM");
 }
 
 void Simulator::execute(std::int64_t cycle, int q, const SimInstr& si, int r) {
@@ -590,7 +754,7 @@ void Simulator::execute(std::int64_t cycle, int q, const SimInstr& si, int r) {
                                             : "more than one instruction from a single-issue IQ in one cycle");
     }
     if (q_is_sxm(q)) {
-        violation(cycle, q, "SXM instructions are not modeled yet");
+        exec_sxm(cycle, q, si, r);
         return;
     }
     const Tag out_tag{si.out_edge, si.out_idx0 + static_cast<std::uint32_t>(r)};

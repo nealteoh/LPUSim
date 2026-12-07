@@ -51,7 +51,16 @@ simulator checks the scheduler's choices independently.
   cycle); a Read of a word whose Write has not landed is a violation.
 * **VXM [P/A].** 16 ALUs, each with its own IQ: add, mul by an immediate, convert (round, shift,
   saturate), relu, max.
-* **SXM.** 28 IQs exist; no SXM op is executed yet (the lowering needs none).
+* **SXM [P/Ours/A].** Two SXMs, 14 IQs each, one per unit [Ours]: North shifters A/B, South shifters
+  A/B, Select A/B, permuter, distributor, two transposers, rotate, three unused. All seven
+  instructions of Table I execute (`Simulator::exec_sxm`): shift North/South N with zero fill,
+  Select (per lane: unshifted / North / South / previous output, Fig. 8), Permute and Distribute
+  with programmed maps, Transpose 16x16, Rotate n x n. Operands may be 1 or 4 streams wide, so an
+  int32 moves as one value. Latencies are [A]: shift and permute 20 (they cross superlanes, which
+  run one cycle apart, so the result is released when the last superlane has it, like ABC); the
+  others 1. Units of one group share an SR position (shifters next to the MEM, then selects), so
+  the copies of one vector leave the SXM aligned. ResNet uses none of this; the toy Llama's softmax
+  uses shift and Select.
 * **IQs and issue channels [P/Ours].** 144 IQs, numbered in column order. Every IQ has "ways":
   independent instruction threads. A MEM IQ has an R-type way (Read, Gather) and a W-type way
   (Write), every IQ has a fetch way (Ifetch). The scheduler reserves *channels* = (IQ, way): 232
@@ -161,7 +170,7 @@ Prefill of 64 tokens: d_model 320, 5 heads x 64, SwiGLU 960, vocab 640, random w
 `make -C src B=... && cd src && $B/llama` (`--layers`, `--seed`, `--tokens`, `--lat`, `--break`).
 The golden model defines every rounding; the run must match all intermediates and int32 logits.
 
-* No SXM op. K, X and V^T are written to MEM at run time (row r in slice r % 16) and LW'd as tiles:
+* K, X and V^T are written to MEM at run time (row r in slice r % 16) and LW'd as tiles:
   ABC(q) on K gives all heads' scores, ABC(W_V row) on X gives V^T, ABC(p) on V^T gives A.V.
 * Lane sums (RMSNorm, softmax) are ABCs on an all-ones tile, two int8 digits each.
 * RoPE uses a second, row-permuted weight tile for rot(q).
@@ -170,4 +179,14 @@ The golden model defines every rounding; the run must match all intermediates an
   fp32 immediates, like the int ones, are carried by the simulator and not packed in the 32-bit text.
 * Golden and simulator call the same libm exp / tanh, so the check does not test a hardware
   approximation of them.
-* Softmax does not subtract the maximum: scores are clipped at 8 and exp is 15-bit fixed point.
+* Softmax subtracts the per-head maximum (int32) before exp, so exp is 15-bit fixed point with its
+  largest value at the maximum. Keys after the query get -2^30 added first, which also makes their
+  exp exactly 0. The maximum is the only SXM use: the scores (lane = head * 64 + key) are rotated
+  inside each head by w, 2w and 3w lanes for w = 1, 4, 16. A rotation is a South shift by w and a
+  North shift by 64 - w of the same vector, combined by Select; the unrotated copy goes through
+  the other shifter set with shift 0 so all copies return to the VXM in the same cycle. w runs on
+  the West SXM and 2w, 3w on the East one. After three round trips every lane holds its head's
+  maximum, which is written to MEM and subtracted in the exp pipeline. `--no-softmax-max` runs the
+  earlier softmax (scores clipped at 8, no SXM) to measure the cost.
+* `llama` prints the timing breakdown per stage: window, cycles added to the end time, instruction
+  issues per unit, and the depth of the deepest pipeline split into unit latency and SR hops.

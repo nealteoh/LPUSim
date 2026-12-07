@@ -7,7 +7,7 @@ Writes
   results/figures/roofline.png           roofline: three weight placements, log-log like the paper's Fig. 9
   results/figures/roofline_vs_paper.png  paper vs ours vs the 32-slice experiment, at the paper's intensities
   results/figures/latency_sensitivity.png  tornado chart: each [A] latency halved and doubled (ResNet-50)
-  results/figures/llama_{timeline,layers,sensitivity}.png  toy Llama (scripts/llama_runs.py)
+  results/figures/llama_{timeline,breakdown,layers,sensitivity}.png  toy Llama (scripts/llama_runs.py)
 from
   results/roofline.csv               three weight placements (src/roofline.cpp)
   results/roofline_wide_weights.csv  weights spread over 32 slices per hemisphere (with the same IW)
@@ -483,8 +483,8 @@ def llama_timeline_figure(results, out_png):
     act = read_csv(os.path.join(results, "llama_activity.csv"))
     end = max(s[2] for s in st)
     _style(plt)
-    fig, (ax, a1, a2) = plt.subplots(3, 1, figsize=(12, 9.4), sharex=True,
-                                     gridspec_kw={"height_ratios": [5.2, 1, 1], "hspace": 0.22})
+    fig, (ax, a1, a2, a3) = plt.subplots(4, 1, figsize=(12, 10.6), sharex=True,
+                                         gridspec_kw={"height_ratios": [5.6, 1, 1, 1], "hspace": 0.26})
     fig.patch.set_facecolor(SURFACE)
     for i, (_, f, l) in enumerate(st):
         ax.barh(i, l - f, left=f, height=0.62, color=SERIES[0])
@@ -494,7 +494,8 @@ def llama_timeline_figure(results, out_png):
     ax.set_ylim(len(st) - 0.4, -0.6)
     width = 32
     for a, key, cap, col, title in ((a1, "mxm_abc", 4, SERIES[1], "MXM planes computing"),
-                                    (a2, "vxm", 16, SERIES[2], "VXM ALUs issuing")):
+                                    (a2, "vxm", 16, SERIES[2], "VXM ALUs issuing"),
+                                    (a3, "sxm", 12, EXPERIMENT, "SXM lane shifters and selects issuing")):
         v = [int(r[key]) for r in act]
         xs = list(range(0, len(v), width))
         ys = [100.0 * sum(v[x:x + width]) / len(v[x:x + width]) / cap for x in xs]
@@ -504,16 +505,94 @@ def llama_timeline_figure(results, out_png):
         a.set_yticklabels(["0%", "50%", "100%"])
         a.set_title(f"{title}: {100.0 * sum(v) / len(v) / cap:.0f}% of {cap} on average ({width}-cycle bins)",
                     loc="left", fontsize=10.5, color=INK)
-    for a in (ax, a1, a2):
+    for a in (ax, a1, a2, a3):
         _axes(a)
         a.grid(True, axis="x", color=GRID, lw=0.8)
-    a2.set_xlim(0, end * 1.05)
-    a2.set_xlabel("program cycle (Sync preamble and superlane stagger not included)")
-    fig.suptitle("Toy Llama on the simulator: when each stage runs (2 layers, 64-token prefill)", x=0.02, y=0.975,
+    a3.set_xlim(0, end * 1.05)
+    a3.set_xlabel("program cycle (Sync preamble and superlane stagger not included)")
+    fig.suptitle("Toy Llama on the simulator: when each stage runs (2 layers, 64-token prefill)", x=0.02, y=0.978,
                  ha="left", fontsize=13, color=INK)
-    fig.text(0.02, 0.932, "Bars run from a stage's first issue to its last result; labels are that window in cycles. "
+    fig.text(0.02, 0.94, "Bars run from a stage's first issue to its last result; labels are that window in cycles. "
              "Stages overlap, so windows do not add up.", fontsize=10, color=INK2)
-    fig.subplots_adjust(left=0.14, right=0.97, top=0.915, bottom=0.07)
+    fig.subplots_adjust(left=0.14, right=0.97, top=0.925, bottom=0.06)
+    _save(fig, out_png)
+    plt.close(fig)
+    return out_png
+
+
+def llama_operators(results):
+    """Timing breakdown per operator: llama_stages.csv with the layers averaged.
+    [(operator, per_layer, adds, depth, {unit: cycles}, vectors)], in program order; per_layer is
+    False for the stages that run once (embed, final norm, LM head)."""
+    ops = {}
+    for r in read_csv(os.path.join(results, "llama_stages.csv")):
+        n = r["stage"]
+        per_layer = n[0].isdigit() and n[1] == "."
+        o = ops.setdefault(n[2:] if per_layer else n, {"per_layer": per_layer, "rows": []})
+        o["rows"].append(r)
+    out = []
+    for name, o in ops.items():
+        k = len(o["rows"])
+        mean = lambda key: sum(int(r[key]) for r in o["rows"]) / k
+        out.append((name, o["per_layer"], mean("adds"), mean("depth"),
+                    {u: mean("depth_" + u) for u in ("mem", "vxm", "mxm", "sxm", "wire")}, mean("vectors")))
+    return out
+
+
+OP_NAMES = {"embed": "embedding lookup", "norm1": "RMSNorm 1", "q,k+rope": "Q, K projections + RoPE", "K tile": "K into a weight tile",
+            "V^T": "V projection, transposed", "scores+max": "scores + per-head max (SXM)", "softmax": "exp + normalize",
+            "A.V + O": "A·V + O projection", "norm2": "RMSNorm 2", "gate,up": "gate, up projections", "SiLU": "SiLU × up",
+            "down": "down projection", "final norm": "final RMSNorm", "LM head": "LM head"}
+
+
+def llama_breakdown_figure(results, out_png):
+    """Timing breakdown of the toy Llama per operator: cycles added to the end-to-end time, and the
+    depth of the operator's pipeline split into unit latency and stream-register hops."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Patch
+
+    ops = llama_operators(results)
+    layers = sum(1 for r in read_csv(os.path.join(results, "llama_stages.csv")) if r["stage"].endswith(".norm1"))
+    total = sum(a * (layers if pl else 1) for _, pl, a, *_ in ops)
+    units = (("mxm", "MXM", SERIES[1]), ("vxm", "VXM", SERIES[2]), ("sxm", "SXM", EXPERIMENT), ("mem", "MEM", SERIES[0]),
+             ("wire", "stream-register hops", "#b9b8b3"))
+    _style(plt)
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 7.2), sharey=True, gridspec_kw={"width_ratios": [1, 1.25], "wspace": 0.06})
+    fig.patch.set_facecolor(SURFACE)
+    for i, (name, pl, adds, depth, split, vec) in enumerate(ops):
+        a1.barh(i, adds, height=0.62, color=SERIES[0])
+        a1.annotate(f"{adds:,.0f}  ({100 * adds * (layers if pl else 1) / total:.0f}%)", (adds, i), xytext=(5, 0),
+                    textcoords="offset points", va="center", fontsize=9.5, color=INK2)
+        x = 0
+        for key, _, col in units:
+            a2.barh(i, split[key], left=x, height=0.62, color=col, edgecolor=SURFACE, lw=1.2)
+            x += split[key]
+        a2.annotate(f"{depth:,.0f}", (depth, i), xytext=(5, 0), textcoords="offset points", va="center", fontsize=9.5, color=INK2)
+    a1.set_yticks(range(len(ops)))
+    a1.set_yticklabels([OP_NAMES.get(n, n) + ("" if pl else " *") for n, pl, *_ in ops], fontsize=10)
+    a1.set_ylim(len(ops) - 0.4, -0.6)
+    for a in (a1, a2):
+        _axes(a)
+        a.grid(True, axis="x", color=GRID, lw=0.8)
+        a.tick_params(axis="y", length=0)
+    a1.set_xlim(0, max(o[2] for o in ops) * 1.32)
+    a2.set_xlim(0, max(o[3] for o in ops) * 1.1)
+    a1.set_xlabel("cycles")
+    a2.set_xlabel("cycles")
+    a1.set_title("Cycles the operator adds to the end-to-end time\n(share of the whole run)", loc="left", fontsize=11, color=INK)
+    a2.set_title("Depth of the operator's pipeline: first instruction to last\nresult for one vector, by where the cycles go",
+                 loc="left", fontsize=11, color=INK)
+    leg = a2.legend(handles=[Patch(facecolor=c, label=lab) for _, lab, c in units], loc="lower right", frameon=True, fontsize=10)
+    leg.get_frame().set_facecolor(SURFACE)
+    leg.get_frame().set_edgecolor(GRID)
+    fig.suptitle(f"Toy Llama timing breakdown per operator ({layers} layers, 64-token prefill; per-layer operators averaged)",
+                 x=0.02, y=0.975, ha="left", fontsize=13, color=INK)
+    fig.text(0.02, 0.035, "* Runs once per program, not once per layer.  An operator streams 64 token vectors one cycle apart, so it "
+             "takes about depth + 64 cycles; operators overlap, so the left bars are\nwhat each one adds to the end time, and they sum "
+             f"to the run ({total:,.0f} cycles before the Sync preamble and superlane stagger).", fontsize=9.5, color=INK2, linespacing=1.4)
+    fig.subplots_adjust(left=0.19, right=0.97, top=0.85, bottom=0.14)
     _save(fig, out_png)
     plt.close(fig)
     return out_png
@@ -571,6 +650,7 @@ def main():
         pngs.append(sensitivity_figure(a.results, os.path.join(fig_dir, "latency_sensitivity.png")))
     if a.only in ("all", "llama"):
         pngs.append(llama_timeline_figure(a.results, os.path.join(fig_dir, "llama_timeline.png")))
+        pngs.append(llama_breakdown_figure(a.results, os.path.join(fig_dir, "llama_breakdown.png")))
         pngs.append(llama_layers_figure(a.results, os.path.join(fig_dir, "llama_layers.png")))
         pngs.append(sensitivity_figure(a.results, os.path.join(fig_dir, "llama_sensitivity.png"), "llama_sensitivity.csv",
                                        "Toy Llama (2 layers)", 50, 1.0))

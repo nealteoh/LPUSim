@@ -3,8 +3,10 @@
 
     python3 scripts/llama_runs.py --bin build/llama       (or: make llama)
 
-Writes results/llama_stages.csv, llama_activity.csv (baseline run), llama_layers.csv (1, 2, 4, 8
-layers) and llama_sensitivity.csv (each assumed [A] latency halved and doubled alone, same columns
+Writes results/llama_stages.csv (the timing breakdown: cycles, instruction issues per unit and
+pipeline depth per stage), llama_activity.csv (baseline run), llama_layers.csv (1, 2, 4, 8 layers),
+llama_softmax_max.csv (the softmax with and without the per-head maximum, i.e. what the SXM step
+costs) and llama_sensitivity.csv (each assumed [A] latency halved and doubled alone, same columns
 as latency_sensitivity.csv). Exits non-zero if any run has a violation or is not bit-exact.
 """
 import argparse
@@ -22,7 +24,8 @@ PARAMS = [("mem_read", "MEM read"), ("mem_write", "MEM write"), ("mem_gather", "
           ("vxm_max", "VXM int max"), ("vxm_fp_add", "VXM fp32 add"), ("vxm_fp_mul", "VXM fp32 mul"),
           ("vxm_fp_minmax", "VXM fp32 min/max"), ("vxm_fp_cvt", "VXM int/fp32 convert"),
           ("vxm_fp_func", "VXM exp, tanh, rsqrt"), ("mxm_lw", "MXM load weights (LW)"),
-          ("mxm_iw", "MXM install weights (IW)"), ("mxm_drain", "MXM drain before a swap")]
+          ("mxm_iw", "MXM install weights (IW)"), ("mxm_drain", "MXM drain before a swap"),
+          ("sxm_shift", "SXM lane shift"), ("sxm_select", "SXM select")]
 
 
 def main():
@@ -39,7 +42,11 @@ def main():
         m = re.search(r"tokens: (\d+) cycles, (\d+) ABC", p.stdout)
         if p.returncode != 0 or not m:
             sys.exit(f"error: llama {' '.join(flags)} failed:\n" + "\n".join(p.stdout.splitlines()[-6:]))
+        g = re.search(r"cosine vs fp32 ([\d.]+), top-1 agreement ([\d.]+)", p.stdout)
+        quality[flags] = (g.group(1), g.group(2))
         return int(m.group(1)), int(m.group(2))
+
+    quality = {}
 
     def write(name, header, rows):
         with open(os.path.join(a.results, name), "w", newline="") as f:
@@ -47,9 +54,14 @@ def main():
             w.writerow(header.split(","))
             w.writerows(rows)
 
-    base, _ = run("--csv", os.path.join(a.results, "llama_stages.csv"),
+    base_flags = ("--csv", os.path.join(a.results, "llama_stages.csv"),
                   "--activity", os.path.join(a.results, "llama_activity.csv"))
+    base, _ = run(*base_flags)
     write("llama_layers.csv", "layers,cycles,abc", [[n, *run("--layers", str(n))] for n in (1, 2, 4, 8)])
+    nomax, _ = run("--no-softmax-max")
+    write("llama_softmax_max.csv", "softmax,cycles,logit_cosine_vs_fp32,top1_agreement_vs_fp32",
+          [["with per-head max (SXM)", base, *quality[base_flags]],
+           ["no max, scores clipped at 8", nomax, *quality[("--no-softmax-max",)]]])
 
     with open(os.path.join(ROOT, "src", "lpusim.h"), encoding="utf-8") as f:
         src = f.read()

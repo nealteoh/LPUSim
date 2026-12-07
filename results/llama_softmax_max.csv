@@ -1,0 +1,3 @@
+softmax,cycles,logit_cosine_vs_fp32,top1_agreement_vs_fp32
+with per-head max (SXM),6374,0.9987,0.938
+"no max, scores clipped at 8",5507,0.9987,0.922

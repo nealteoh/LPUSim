@@ -1,7 +1,11 @@
 // main_llama.cpp - toy Llama prefill: build, calibrate, compile, simulate, compare with the golden
-// reference bit for bit, and print cycles per stage.
+// reference bit for bit, and print the timing breakdown: per stage its cycles, its instruction
+// issues per unit, and the depth of its longest instruction chain split into unit latency and wire
+// hops (StageStat in llama.h).
 //   llama [--layers N] [--seed S] [--tokens S] [--latency csv] [--lat name=d_func] [--sxm-hops n] [--csv stages.csv] [--activity act.csv]
+//         [--no-softmax-max]
 // --tokens runs a different prompt seed than the one used for calibration.
+// --no-softmax-max runs the softmax without the per-head maximum (no SXM), to measure what the maximum costs.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +22,7 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int layers = 2, seed = 1, tok = -1;
     bool brk = false;   // --break: flip one bit of every word in one weight slice; must end in MISMATCH
+    bool smax = true;
     std::string csv = "../planning/instruction-timing-table.csv", out, act_csv;
     int hops = -1;
     std::vector<std::pair<std::string, int>> over;
@@ -28,6 +33,7 @@ int main(int argc, char** argv) {
         else if (val("--tokens")) tok = std::atoi(argv[++i]);
         else if (val("--latency")) csv = argv[++i];
         else if (!std::strcmp(argv[i], "--break")) brk = true;
+        else if (!std::strcmp(argv[i], "--no-softmax-max")) smax = false;
         else if (val("--activity")) act_csv = argv[++i];
         else if (val("--sxm-hops")) hops = std::atoi(argv[++i]);
         else if (val("--csv")) out = argv[++i];
@@ -40,6 +46,7 @@ int main(int argc, char** argv) {
     }
     try {
         Net net = build(layers, static_cast<unsigned>(seed));
+        net.softmax_max = smax;
         std::vector<int> tokens = random_tokens(static_cast<unsigned>(seed) + 50);
         Golden gold = golden(net, tokens, true);
         if (tok >= 0) {
@@ -68,10 +75,25 @@ int main(int argc, char** argv) {
         int checked = 0;
         const std::string bad = cc.compare(gold, sim, &checked);
         const std::size_t wrong = cc.wrong_logits(gold, sim);
-        std::printf("%-12s %8s %8s %8s %8s\n", "stage", "first", "last", "span", "ABC");
-        for (const auto& s : cc.stages)
-            std::printf("%-12s %8lld %8lld %8lld %8llu\n", s.name.c_str(), static_cast<long long>(s.first),
-                        static_cast<long long>(s.last), static_cast<long long>(s.last - s.first), static_cast<unsigned long long>(s.abc));
+        // adds = cycles by which the stage moves the end of the program (stages overlap, so spans
+        // do not add up to the total; these do).
+        std::vector<std::int64_t> adds;
+        std::int64_t frontier = 0;
+        for (const auto& s : cc.stages) {
+            adds.push_back(std::max<std::int64_t>(0, s.last - frontier));
+            frontier = std::max(frontier, s.last);
+        }
+        std::printf("%-13s %6s %6s %5s %5s | %5s %5s %5s %5s %5s %3s | %5s = %4s %4s %4s %4s %4s\n", "stage", "first", "last", "span", "adds",
+                    "ABC", "VXM", "SXM", "read", "write", "LW", "depth", "MEM", "VXM", "MXM", "SXM", "wire");
+        for (std::size_t i = 0; i < cc.stages.size(); ++i) {
+            const auto& s = cc.stages[i];
+            std::printf("%-13s %6lld %6lld %5lld %5lld | %5llu %5llu %5llu %5llu %5llu %3llu | %5d = %4d %4d %4d %4d %4d\n", s.name.c_str(),
+                        static_cast<long long>(s.first), static_cast<long long>(s.last), static_cast<long long>(s.last - s.first),
+                        static_cast<long long>(adds[i]), static_cast<unsigned long long>(s.abc), static_cast<unsigned long long>(s.vxm),
+                        static_cast<unsigned long long>(s.sxm), static_cast<unsigned long long>(s.mem_read),
+                        static_cast<unsigned long long>(s.mem_write), static_cast<unsigned long long>(s.lw), s.depth, s.depth_mem,
+                        s.depth_vxm, s.depth_mxm, s.depth_sxm, s.depth_wire);
+        }
         std::printf("llama %d layers, %d tokens: %lld cycles, %llu ABC, %llu instructions, %llu violations, %llu underflows, %llu overflows\n",
                     layers, kT, static_cast<long long>(cycles), static_cast<unsigned long long>(sim.abc_issued),
                     static_cast<unsigned long long>(sim.issued), static_cast<unsigned long long>(sim.violations),
@@ -85,17 +107,22 @@ int main(int argc, char** argv) {
         std::printf("logits: %zu of %d differ -> %s\n", wrong, kT * kVocab, ok ? "BIT-EXACT" : "MISMATCH");
         if (!out.empty()) {
             std::ofstream f(out);
-            f << "stage,first,last,span,abc\n";
-            for (const auto& s : cc.stages) f << '"' << s.name << "\"," << s.first << ',' << s.last << ',' << s.last - s.first << ',' << s.abc << '\n';
+            f << "stage,first,last,span,adds,abc,vxm,sxm,mem_read,mem_write,lw,vectors,depth,depth_mem,depth_vxm,depth_mxm,depth_sxm,depth_wire\n";
+            for (std::size_t i = 0; i < cc.stages.size(); ++i) {
+                const auto& s = cc.stages[i];
+                f << '"' << s.name << "\"," << s.first << ',' << s.last << ',' << s.last - s.first << ',' << adds[i] << ',' << s.abc << ','
+                  << s.vxm << ',' << s.sxm << ',' << s.mem_read << ',' << s.mem_write << ',' << s.lw << ',' << s.vectors << ',' << s.depth
+                  << ',' << s.depth_mem << ',' << s.depth_vxm << ',' << s.depth_mxm << ',' << s.depth_sxm << ',' << s.depth_wire << '\n';
+            }
         }
         if (!act_csv.empty()) {   // program cycles: the Sync preamble is cut off, like the stage times
             std::ofstream f(act_csv);
-            f << "cycle,mxm_abc,vxm\n";
+            f << "cycle,mxm_abc,vxm,sxm\n";
             auto get = [](const std::vector<std::uint8_t>& v, std::int64_t c) {
                 return c < static_cast<std::int64_t>(v.size()) ? int(v[static_cast<std::size_t>(c)]) : 0;
             };
             for (std::int64_t c = lat.sync_cycles; c <= sim.last_cycle; ++c)
-                f << c - lat.sync_cycles << ',' << get(sim.act.abc, c) << ',' << get(sim.act.vxm, c) << '\n';
+                f << c - lat.sync_cycles << ',' << get(sim.act.abc, c) << ',' << get(sim.act.vxm, c) << ',' << get(sim.act.sxm, c) << '\n';
         }
         return ok ? 0 : 1;
     } catch (const std::exception& e) {

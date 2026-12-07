@@ -5,7 +5,9 @@
 //   2  streaming add (Listing 1, p.151): 1 vector and 1,024 vectors
 //   3  three adds competing for the same slices (reservation table)
 //   3b a hand-broken schedule is caught by the simulator
-//   5+ matmul / maxpool / conv / bottleneck live in compiler tests (tests_layers.cpp)
+//   5-8 IQ map, IQ bounds, Ifetch chunks, fp32 VXM ops
+//   9  SXM: every instruction of Table I, scheduled on its unit's IQ and checked lane by lane
+//   matmul / maxpool / conv / bottleneck live in compiler tests (tests_layers.cpp)
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -442,6 +444,192 @@ static bool test_vxm_fp() {
                  "d_func " + lat_s + "bad lanes " + std::to_string(bad) + ", violations " + std::to_string(viol));
 }
 
+// 9: SXM. Each case reads its operands from MEM on the West side, runs one SXM unit (or a
+// shifter set + select, as in Fig. 8) and writes the result back to MEM.
+static bool test_sxm() {
+    Floorplan fp;
+    LatencyTable lat;
+    std::mt19937 rng(11);
+    const auto W = [](int i) { return Floorplan::mem_global(true, i); };
+    const auto U = [](int i) { return static_cast<std::size_t>(i); };
+    auto fill = [&](Simulator& s, int g, int addr) {
+        Vector v;
+        for (auto& b : v) b = static_cast<std::uint8_t>(rng());
+        s.mem(g)[U(addr)] = v;
+        return v;
+    };
+    std::string detail;
+    std::uint64_t viol = 0;
+    int bad = 0;
+    auto finish = [&](const char* name, Scheduler& sch, Simulator& s, int wrong) {
+        (void)sch;
+        viol += s.violations;
+        bad += wrong;
+        detail += std::string(name) + (wrong ? " (" + std::to_string(wrong) + " bad), " : ", ");
+    };
+
+    {   // lane shifts on one stream and on an int32 (SG4)
+        for (int width : {1, 4})
+            for (bool north : {true, false}) {
+                Scheduler sch(fp, lat);
+                Simulator s(fp, lat);
+                const int n = static_cast<int>(rng() % 100) + 1;
+                Pipeline p;
+                const int ei = p.add_edge(width), eo = p.add_edge(width);
+                std::vector<Vector> x;
+                for (int b = 0; b < width; ++b) {
+                    x.push_back(fill(s, W(b), 10));
+                    p.produce(p.add_op(make_read(W(b), 10, 1)), ei, b, 1);
+                }
+                const int id = p.add_op(make_sxm(true, north ? kSxmNorthA : kSxmSouthB, north ? Opcode::SxmShiftNorth : Opcode::SxmShiftSouth, 1, n));
+                p.consume(id, 0, ei, 0, width);
+                p.produce(id, eo, 0, width);
+                for (int b = 0; b < width; ++b) p.consume(p.add_op(make_write(W(8 + b), 20, 1)), 0, eo, b, 1);
+                sch.place(p);
+                s.run(sch.emit());
+                int wrong = 0;
+                for (int b = 0; b < width; ++b)
+                    for (int i = 0; i < kLanes; ++i) {
+                        const int src = north ? i - n : i + n;
+                        wrong += s.mem(W(8 + b))[20][U(i)] != (src >= 0 && src < kLanes ? x[U(b)][U(src)] : 0);
+                    }
+                finish(north ? (width == 1 ? "shift N" : "shift N int32") : (width == 1 ? "shift S" : "shift S int32"), sch, s, wrong);
+            }
+    }
+    {   // Fig. 8: North 2 and South 3 of one vector, composed by Select; code 3 keeps the old output
+        Scheduler sch(fp, lat);
+        Simulator s(fp, lat);
+        Pipeline p;
+        const int ex = p.add_edge(1), en = p.add_edge(1), es = p.add_edge(1), eu = p.add_edge(1), ec = p.add_edge(1), eo = p.add_edge(1);
+        const Vector x0 = fill(s, W(0), 10), x1 = fill(s, W(0), 11);
+        Vector c0, c1;
+        for (int i = 0; i < kLanes; ++i) { c0[U(i)] = static_cast<std::uint8_t>(rng() % 3); c1[U(i)] = static_cast<std::uint8_t>(rng() % 4); }
+        s.mem(W(1))[10] = c0;
+        s.mem(W(1))[11] = c1;
+        p.produce(p.add_op(make_read(W(0), 10, 2)), ex, 0, 1);
+        p.produce(p.add_op(make_read(W(1), 10, 2)), ec, 0, 1);
+        const int n_id = p.add_op(make_sxm(true, kSxmNorthA, Opcode::SxmShiftNorth, 2, 2));
+        const int s_id = p.add_op(make_sxm(true, kSxmSouthA, Opcode::SxmShiftSouth, 2, 3));
+        const int u_id = p.add_op(make_sxm(true, kSxmNorthB, Opcode::SxmShiftNorth, 2, 0));   // unshifted copy, same delay
+        for (auto [id, e] : {std::pair<int, int>{n_id, en}, {s_id, es}, {u_id, eu}}) {
+            p.consume(id, 0, ex, 0, 1);
+            p.produce(id, e, 0, 1);
+        }
+        const int sel = p.add_op(make_sxm(true, kSxmSelA, Opcode::SxmSelect, 2));
+        p.consume(sel, 0, eu, 0, 1);
+        p.consume(sel, 1, en, 0, 1);
+        p.consume(sel, 2, es, 0, 1);
+        p.consume(sel, 3, ec, 0, 1);
+        p.produce(sel, eo, 0, 1);
+        p.consume(p.add_op(make_write(W(8), 20, 2)), 0, eo, 0, 1);
+        sch.place(p);
+        s.run(sch.emit());
+        int wrong = 0;
+        Vector y0{};
+        for (int m = 0; m < 2; ++m)
+            for (int i = 0; i < kLanes; ++i) {
+                const Vector& x = m ? x1 : x0;
+                const int c = (m ? c1 : c0)[U(i)];
+                const std::uint8_t want = c == 0 ? x[U(i)] : c == 1 ? (i >= 2 ? x[U(i - 2)] : 0) : c == 2 ? (i + 3 < kLanes ? x[U(i + 3)] : 0) : y0[U(i)];
+                if (m == 0) y0[U(i)] = want;
+                wrong += s.mem(W(8))[U(20 + m)][U(i)] != want;
+            }
+        finish("N2 + S3 + select (Fig. 8)", sch, s, wrong);
+    }
+    {   // permute (random bijection) and distribute (random 16-lane map with zero fill)
+        for (bool perm : {true, false}) {
+            Scheduler sch(fp, lat);
+            Simulator s(fp, lat);
+            std::array<std::uint16_t, kLanes> pm;
+            for (int i = 0; i < kLanes; ++i) pm[U(i)] = static_cast<std::uint16_t>(i);
+            std::shuffle(pm.begin(), pm.end(), rng);
+            std::array<std::int8_t, 16> dm;
+            for (auto& j : dm) j = static_cast<std::int8_t>(static_cast<int>(rng() % 17) - 1);
+            s.permute_maps = {{}, pm};
+            s.distribute_maps = {{}, {}, dm};
+            Pipeline p;
+            const int ei = p.add_edge(1), eo = p.add_edge(1);
+            const Vector x = fill(s, W(0), 10);
+            p.produce(p.add_op(make_read(W(0), 10, 1)), ei, 0, 1);
+            const int id = p.add_op(perm ? make_sxm(true, kSxmPerm, Opcode::SxmPermute, 1, 0, 1) : make_sxm(true, kSxmDist, Opcode::SxmDistribute, 1, 0, 2));
+            p.consume(id, 0, ei, 0, 1);
+            p.produce(id, eo, 0, 1);
+            p.consume(p.add_op(make_write(W(8), 20, 1)), 0, eo, 0, 1);
+            sch.place(p);
+            s.run(sch.emit());
+            int wrong = 0;
+            for (int i = 0; i < kLanes; ++i) {
+                if (perm) wrong += s.mem(W(8))[20][pm[U(i)]] != x[U(i)];
+                else wrong += s.mem(W(8))[20][U(i)] != (dm[U(i % 16)] < 0 ? 0 : x[U(i / 16 * 16 + dm[U(i % 16)])]);
+            }
+            finish(perm ? "permute" : "distribute", sch, s, wrong);
+        }
+    }
+    {   // transpose: 16 streams in, 16 out (East SXM, to cover the mirrored IQ map)
+        Scheduler sch(fp, lat);
+        Simulator s(fp, lat);
+        const auto E = [](int i) { return Floorplan::mem_global(false, i); };
+        Pipeline p;
+        const int ei = p.add_edge(16), eo = p.add_edge(16);
+        std::vector<Vector> x;
+        for (int b = 0; b < 16; ++b) {
+            x.push_back(fill(s, E(b), 10));
+            p.produce(p.add_op(make_read(E(b), 10, 1)), ei, b, 1);
+        }
+        const int id = p.add_op(make_sxm(false, kSxmTransB, Opcode::SxmTranspose, 1));
+        p.consume(id, 0, ei, 0, 16);
+        p.produce(id, eo, 0, 16);
+        for (int b = 0; b < 16; ++b) p.consume(p.add_op(make_write(E(16 + b), 20, 1)), 0, eo, b, 1);
+        sch.place(p);
+        s.run(sch.emit());
+        int wrong = 0;
+        for (int b = 0; b < 16; ++b)
+            for (int i = 0; i < kLanes; ++i) wrong += s.mem(E(16 + b))[20][U(i)] != x[U(i % 16)][U(i / 16 * 16 + b)];
+        finish("transpose 16x16", sch, s, wrong);
+    }
+    {   // rotate 3x3: 9 output streams
+        Scheduler sch(fp, lat);
+        Simulator s(fp, lat);
+        Pipeline p;
+        const int ei = p.add_edge(1), eo = p.add_edge(9);
+        const Vector x = fill(s, W(0), 10);
+        p.produce(p.add_op(make_read(W(0), 10, 1)), ei, 0, 1);
+        const int id = p.add_op(make_sxm(true, kSxmRot, Opcode::SxmRotate, 1, 3));
+        p.consume(id, 0, ei, 0, 1);
+        p.produce(id, eo, 0, 9);
+        for (int k = 0; k < 9; ++k) p.consume(p.add_op(make_write(W(8 + k), 20, 1)), 0, eo, k, 1);
+        sch.place(p);
+        s.run(sch.emit());
+        int wrong = 0;
+        for (int k = 0; k < 9; ++k)
+            for (int i = 0; i < kLanes; ++i) {
+                const int j = i % 16, a = j / 3, b = j % 3;
+                wrong += s.mem(W(8 + k))[20][U(i)] != (j < 9 ? x[U(i / 16 * 16 + ((a + k / 3) % 3) * 3 + (b + k % 3) % 3)] : 0);
+            }
+        finish("rotate 3x3", sch, s, wrong);
+    }
+    std::uint64_t caught = 0;
+    {   // a South shift issued on a North shifter's IQ must be rejected
+        Scheduler sch(fp, lat);
+        Simulator s(fp, lat);
+        Pipeline p;
+        const int ei = p.add_edge(1), eo = p.add_edge(1);
+        p.produce(p.add_op(make_read(W(0), 10, 1)), ei, 0, 1);
+        POp o = make_sxm(true, kSxmNorthA, Opcode::SxmShiftNorth, 1, 1);
+        o.ins.in.opcode = Opcode::SxmShiftSouth;
+        const int id = p.add_op(o);
+        p.consume(id, 0, ei, 0, 1);
+        p.produce(id, eo, 0, 1);
+        sch.place(p);
+        s.run(sch.emit());
+        caught = s.violations;
+    }
+    return check("9  SXM: lane shifts, select, permute, distribute, transpose, rotate", bad == 0 && viol == 0 && caught > 0,
+                 detail + "d_func shift " + std::to_string(lat.sxm_shift.d_func) + ", select " + std::to_string(lat.sxm_select.d_func) +
+                     ", permute " + std::to_string(lat.sxm_permute.d_func) + "; wrong unit caught: " + (caught ? "yes" : "NO") +
+                     ", violations " + std::to_string(viol));
+}
+
 int main() {
     int fails = 0;
     fails += !test_streams_equivalence();
@@ -455,6 +643,7 @@ int main() {
     fails += !test_iq_bounds();
     fails += !test_ifetch_chunks();
     fails += !test_vxm_fp();
+    fails += !test_sxm();
     std::printf("\n%s (%d failed)\n", fails ? "FAILED" : "ALL PASSED", fails);
     return fails ? 1 : 0;
 }

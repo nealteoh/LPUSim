@@ -5,7 +5,7 @@ Do not edit by hand. Batch 1, host I/O excluded, Sync preamble and superlane sta
 
 **Every result here (ResNet, roofline, sensitivity, LLM) uses one weight-swap model: IW = 1 cycle, and a plane may not swap until 20 cycles after its last multiply (the drain); both assumptions [A], neither fitted to the paper.** Both are set in `planning/instruction-timing-table.xlsx` (MXM rows "IW (from LW buffer)" and "IW wait after last ABC (drain)"). The only exceptions are the roofline comparison sweeps of the two earlier models (IW = 1 with no drain; IW = 10 fitted to Fig. 9), labeled where they appear.
 
-Tests: 21 passed, 0 failed (`results/tests.log`).
+Tests: 22 passed, 0 failed (`results/tests.log`).
 
 ## ResNet
 
@@ -139,3 +139,66 @@ Each assumed [A] value halved and doubled on its own (`scripts/sensitivity.py`);
 No instruction latency moves ResNet-50 by more than 3.4% (MXM drain before a swap, +1,713 cycles). The widest range is MXM drain before a swap (2,071 cycles, 4.1% of the baseline), so ResNet-50 is not sensitive to these values. This sweep is ResNet-50 only: the roofline section shows where the swap model does matter.
 
 ![latency sensitivity](figures/latency_sensitivity.png)
+
+## Toy Llama (`make llama`, `results/llama_*.csv`)
+
+A 2-layer Llama-style decoder (d_model 320, 5 heads x 64, FFN 960, vocab 640, random weights), one prefill pass over 64 tokens. It takes **6,374 cycles** (10.0K tokens/s of prefill at 1 GHz) and matches its integer reference bit for bit: every intermediate tensor and every logit, 0 violations. Each extra layer adds about 2,918 cycles (1 to 8 layers: 3,479, 6,374, 12,181, 23,903).
+
+### Softmax maximum on the SXM
+
+The softmax subtracts each head's largest score before exp. A head's 64 scores lie across 64 lanes of one vector, so this maximum is a cross-lane step, which the VXM and MXM cannot do: it is the one place the model needs the SXM. The SXM rotates the scores inside each head's lanes (a South shift and a North shift of the same vector, combined by Select, as in the paper's Fig. 8), and the VXM takes the max of the rotated and unrotated copies. Rotations by w, 2w and 3w for w = 1, 4, 16 put the head's maximum in all 64 lanes after 3 round trips between the VXM and the two SXMs.
+
+| softmax | cycles | logit cosine vs fp32 | top-1 agreement vs fp32 |
+|---|---:|---:|---:|
+| with per-head max (SXM) | 6,374 | 0.9987 | 0.938 |
+| no max, scores clipped at 8 | 5,507 | 0.9987 | 0.922 |
+
+The maximum costs **867 cycles (15.7%)**, 434 per layer. Most of that is distance, not SXM work: the scores pipeline is 470 cycles deep, of which 378 are stream-register hops (each round trip crosses a whole hemisphere twice) and 63 are SXM latency. The run without the maximum clips scores at 8 instead; it is kept only for this comparison (`llama --no-softmax-max`).
+
+SXM timing is not in the paper, so it is assumed [A]: a lane shift takes 20 cycles (it moves data between superlanes, which run one cycle apart, the same reasoning as the MXM's 20) and Select takes 1. The sweep below shows how much those choices matter. All seven SXM instructions of Table I run in the simulator and are unit-tested (`src/tests.cpp`, test 9); the model uses shift and select only. ResNet's max pool does not use the SXM: in our layout every pixel is its own MEM word, so each of the 9 taps is the same lanes of a different word and nothing has to move across lanes. The paper's max pool (Fig. 11) needs Transpose16 and Rotate because its layout keeps a spatial dimension inside the word.
+
+### Timing breakdown per operator
+
+Per-layer operators are averaged over the layers. *adds* is what the operator adds to the end-to-end time (operators overlap, so these, not the windows, sum to the run). *depth* is the time one vector takes through the operator's deepest pipeline, split into the latency of each unit on its longest chain and the stream-register hops between them; an operator streams 64 vectors, so it takes about depth + 64 cycles. The counts are instruction issues (one per vector).
+
+| operator | adds (cycles) | share of run | depth | MXM | VXM | SXM | MEM | hops | ABC | VXM ops | SXM ops | tiles loaded |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| embedding lookup (once) | 128 | 2% | 64 | 0 | 0 | 0 | 4 | 60 | 0 | 0 | 0 | 0 |
+| RMSNorm 1 | 236 | 7% | 176 | 20 | 23 | 0 | 2 | 130 | 128 | 768 | 0 | 2 |
+| Q, K projections + RoPE | 240 | 8% | 144 | 20 | 7 | 0 | 2 | 115 | 256 | 1,024 | 0 | 4 |
+| K into a weight tile | 88 | 3% | 54 | 0 | 0 | 0 | 4 | 50 | 0 | 0 | 0 | 0 |
+| V projection, transposed | 310 | 10% | 175 | 20 | 5 | 0 | 2 | 148 | 320 | 960 | 0 | 1 |
+| scores + per-head max (SXM) | 493 | 16% | 470 | 20 | 7 | 63 | 2 | 378 | 64 | 896 | 2,112 | 1 |
+| exp + normalize | 318 | 10% | 155 | 20 | 23 | 0 | 2 | 110 | 128 | 1,216 | 0 | 2 |
+| A·V + O projection | 374 | 12% | 130 | 20 | 4 | 0 | 2 | 104 | 128 | 384 | 0 | 2 |
+| RMSNorm 2 | 220 | 7% | 159 | 20 | 23 | 0 | 2 | 114 | 128 | 768 | 0 | 2 |
+| gate, up projections | 274 | 9% | 143 | 20 | 3 | 0 | 2 | 118 | 384 | 768 | 0 | 6 |
+| SiLU × up | 134 | 4% | 36 | 0 | 19 | 0 | 2 | 15 | 0 | 1,728 | 0 | 0 |
+| down projection | 204 | 6% | 147 | 20 | 6 | 0 | 2 | 120 | 192 | 384 | 0 | 3 |
+| final RMSNorm (once) | 222 | 4% | 159 | 20 | 23 | 0 | 2 | 114 | 128 | 768 | 0 | 2 |
+| LM head (once) | 189 | 3% | 126 | 20 | 0 | 0 | 2 | 104 | 128 | 0 | 0 | 2 |
+
+One layer is 2,891 cycles: attention 1,822 (63%), the MLP 614 (21%), the two RMSNorms 456 (16%). Across the operators, 79% of pipeline depth is stream-register hops and the rest is unit latency: with only 64 vectors per operator the program is limited by distance on the chip, not by the MXM or VXM. The run ends at program cycle 6,321; the Sync preamble and superlane stagger bring it to 6,374.
+
+![llama breakdown](figures/llama_breakdown.png)
+
+![llama timeline](figures/llama_timeline.png)
+
+### Latency sensitivity (toy Llama, `results/llama_sensitivity.csv`)
+
+| value | tag | assumed | halved | doubled |
+|---|---|---:|---:|---:|
+| SXM crossing | A | 4 hops | -100 (-1.6%) | +188 (+2.9%) |
+| SXM lane shift | A | 20 | -60 (-0.9%) | +120 (+1.9%) |
+| VXM exp, tanh, rsqrt | A | 8 | -38 (-0.6%) | +85 (+1.3%) |
+| VXM int mul | A | 2 | -22 (-0.3%) | +46 (+0.7%) |
+| VXM fp32 mul | A | 3 | n/a | +62 (+1.0%) |
+| MEM read | A | 1 | n/a | +23 (+0.4%) |
+| VXM int max | A | 1 | n/a | +19 (+0.3%) |
+| VXM int/fp32 convert | A | 1 | n/a | +18 (+0.3%) |
+| VXM int add | A | 1 | n/a | +17 (+0.3%) |
+| VXM int convert | A | 1 | n/a | +15 (+0.2%) |
+
+Values that move the run by fewer than 15 cycles are left out (all 18 are in the CSV). Every run is bit-exact.
+
+![llama sensitivity](figures/llama_sensitivity.png)

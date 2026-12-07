@@ -70,7 +70,9 @@ rate.
    - Subtract the max, then exp.
    - **→ (d):** with tokens across lanes, the max is a **cross-lane** reduction. Across tiles it is a
      lane-wise VXM max; the last step over 320 lanes needs an SXM shift tree of about 9 shift+max
-     steps per head. That is the only SXM use in decode, and the simulator doesn't execute SXM yet.
+     steps per head. That is the only SXM use in decode. The simulator now executes SXM ops, and the
+     toy Llama does this max for a 64-token prefill with 3 round trips (rotations by w, 2w, 3w lanes
+     for w = 1, 4, 16 inside each 64-lane head): +867 cycles, 15.7% (`results/REPORT.md`).
      The alternative, q as weights with token-major scores, makes the max lane-wise but then needs a
      transpose of p, a cross-lane step on every token.
 5. **Output.** LW each Vᵀ tile; ABC with p of each head. Sum the partial products over tiles in
@@ -148,9 +150,11 @@ separate-program runs don't. → (e)
 
 ## Not done yet / open items
 
-* **Cross-lane max for softmax (d).** It needs SXM execution in the simulator, which isn't there
-  yet. This is the only SXM op in this decode design.
-* **Not timed yet:** VXM ops (RMSNorm, RoPE, softmax, SiLU, divide). **→ (e)**
+* **Cross-lane max for softmax (d).** Done in the toy Llama prefill (64 keys per head, SXM lane
+  shifts + Select, bit-exact). Not done for this decode layout, where a head's keys span several
+  320-lane tiles: that needs a lane-wise max across tiles first, then a tree over 320 lanes.
+* **VXM ops (RMSNorm, RoPE, softmax, SiLU):** timed in the toy Llama's per-operator breakdown
+  (`results/REPORT.md`, prefill). Not yet timed for decode with this KV-cache layout. **→ (e)**
 * **One KV head group of ≤ 320 lanes.** Both models fit, but bigger models need several groups, and
   the script stops if a config needs more.
 * **No end-to-end check of this KV-cache layout yet.** This is the layout and per-op timing. Raidul

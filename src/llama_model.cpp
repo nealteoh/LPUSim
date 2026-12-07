@@ -236,7 +236,7 @@ Golden golden(Net& N, const std::vector<int>& tok, bool calib) {
         for (int i = 0; i < kD; ++i) at(x, t, i, kD) = static_cast<std::int8_t>(at(N.embed, tok[U(t)], i, kD));
     G.x0 = x;
     float sx = N.s_embed;
-    N.c_exp = 32639.0f / std::exp(kClip);
+    N.c_exp = N.softmax_max ? kExpScale : kExpScale / std::exp(kClip);
     for (LayerW& L : N.layers) {
         LayerTrace T;
         float sn;
@@ -262,15 +262,25 @@ Golden golden(Net& N, const std::vector<int>& tok, bool calib) {
         T.ehi.resize(U(kT * kD));
         T.elo.resize(U(kT * kD));
         T.p.resize(U(kT * kD));
+        T.smax.resize(U(kT * kD));
         std::vector<I64> acc(U(kT * kD), 0);
         for (int t = 0; t < kT; ++t)
             for (int h = 0; h < kHeads; ++h) {
-                std::int32_t e[kT], sum = 0;
+                std::int32_t s[kT], e[kT], sum = 0, mx = INT32_MIN;
                 for (int f = 0; f < kT; ++f) {
-                    std::int32_t s = 0;
-                    for (int i = 0; i < kHeadDim; ++i) s += at(T.q, t, h * kHeadDim + i, kD) * at(T.k, f, h * kHeadDim + i, kD);
-                    e[f] = static_cast<std::int32_t>(std::nearbyint(std::exp(std::min(static_cast<float>(s) * L.c_score, kClip)) * N.c_exp));
-                    if (f > t) e[f] = 0;
+                    s[f] = N.softmax_max && f > t ? kMaskBias : 0;
+                    for (int i = 0; i < kHeadDim; ++i) s[f] += at(T.q, t, h * kHeadDim + i, kD) * at(T.k, f, h * kHeadDim + i, kD);
+                    mx = std::max(mx, s[f]);
+                }
+                for (int f = 0; f < kT; ++f) {
+                    T.smax[U(t * kD + h * kT + f)] = mx;
+                    if (N.softmax_max) {
+                        e[f] = static_cast<std::int32_t>(std::nearbyint(std::exp(static_cast<float>(s[f] - mx) * L.c_score) * N.c_exp));
+                        if (f > t && e[f] != 0) throw std::runtime_error("softmax: a masked score did not underflow to 0");
+                    } else {
+                        e[f] = static_cast<std::int32_t>(std::nearbyint(std::exp(std::min(static_cast<float>(s[f]) * L.c_score, kClip)) * N.c_exp));
+                        if (f > t) e[f] = 0;
+                    }
                     sum += e[f];
                     const int hi = (e[f] + 128) >> 8;
                     if (hi > 127) throw std::runtime_error("softmax fixed point overflow");

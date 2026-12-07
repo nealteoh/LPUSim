@@ -11,8 +11,9 @@
 //     copying every SR every cycle. tests.cpp checks the two agree on random traffic.
 //   * Simulator: 144 instruction queues (IQs). MEM slices (one IQ each, R-type + W-type ways,
 //     2 banks, Read/Write/Gather), the VXM (16 ALU IQs), 4 MXM planes (LW buffer, IW, ABC; 3 IQs
-//     per plane), 28 SXM IQs (no SXM op is modeled yet). Each IQ way runs a program of NOP N /
-//     instruction / Repeat n,d entries, exactly what the scheduler emits.
+//     per plane), and the two SXMs (14 IQs each: lane shifters, select, permute, distribute,
+//     transpose, rotate). Each IQ way runs a program of NOP N / instruction / Repeat n,d entries,
+//     exactly what the scheduler emits.
 //
 // Checks done every cycle (all are hard errors the scheduler must never trigger):
 //   - two writers on one stream register in one cycle
@@ -23,9 +24,10 @@
 //   - more than one R-type or more than one W-type instruction from one MEM IQ in one cycle,
 //     or more than one instruction from any other IQ in one cycle
 //
-// Superlane stagger: every op used here is lane-local except the MXM reduction, whose 20-cycle
-// d_func already covers it (decision T2), so superlane t is an exact copy of superlane 0 shifted
-// by t cycles. We simulate superlane-0 time and add LatencyTable::stagger (19) to the end time.
+// Superlane stagger: every op used here is lane-local except the MXM reduction and the SXM lane
+// shift / permute, whose 20-cycle d_func already covers it (decision T2; SXM [A]), so superlane t
+// is an exact copy of superlane 0 shifted by t cycles. We simulate superlane-0 time and add
+// LatencyTable::stagger (19) to the end time.
 #pragma once
 
 #include <array>
@@ -69,7 +71,8 @@ inline constexpr int kVxmAlus = 16;        // per lane [P] p.152
 //     LW of tile k+1 overlaps ABC of tile k; IW sits between them in time (enforced by the
 //     compiler's per-plane ordering, not by sharing an IQ).
 //   * VXM: 16 IQs, one per ALU, 1 way each.
-//   * SXM: 14 IQs per side, 1 way each. ResNet-50 leaves them empty.
+//   * SXM [Ours]: 14 IQs per side, 1 way each, one per unit of the SXM (SxmRole below). ResNet-50
+//     leaves them empty; the toy Llama's softmax uses the lane shifters and the selects.
 // Every IQ other than MEM is single-issue [Ours].
 // ---------------------------------------------------------------------------------------------
 inline constexpr int kMxmIqsPerPlane = 3;                    // LW, IW, ABC [Ours]
@@ -124,6 +127,27 @@ inline int q_plane(int q) { return (q - kQMxmBase) / kMxmIqsPerPlane; }
 inline int q_mxm_role(int q) { return (q - kQMxmBase) % kMxmIqsPerPlane; }
 inline int q_sxm_index(int q) { return (q - kQSxmBase) % kSxmIqsPerHem; }
 inline bool q_sxm_west(int q) { return q - kQSxmBase < kSxmIqsPerHem; }
+// SXM units [Ours]. The paper names the units but not how the SXM's IQs map to them:
+//   * "two sets of lane shifters that execute shift instructions both North and South" (p.153):
+//     North A/B and South A/B. A set shifts one vector both ways; Select builds the composite
+//     of Fig. 8 from the unshifted / North / South streams.
+//   * one permuter, one distributor, two transposers ("Each [SXM] can issue two transpose
+//     instructions", p.153), one rotate unit. Three IQs are left unused.
+// A role counts from the MEM side outwards, so the two hemispheres mirror each other: the East
+// IQ index of a role is the role, the West one is 13 - role (IQ ids run west to east).
+enum SxmRole : int {
+    kSxmNorthA = 0, kSxmNorthB, kSxmSouthA, kSxmSouthB,   // lane shifters
+    kSxmSelA, kSxmSelB,                                   // select
+    kSxmPerm, kSxmDist,                                   // permuter, distributor
+    kSxmTransA, kSxmTransB, kSxmRot,                      // transposers, rotate
+    kSxmRoles
+};
+inline int q_sxm_unit(bool west, int role) { return q_sxm(west, west ? kSxmIqsPerHem - 1 - role : role); }
+inline int q_sxm_role(int q) { return q_sxm_west(q) ? kSxmIqsPerHem - 1 - q_sxm_index(q) : q_sxm_index(q); }
+// Position group inside the SXM, 0 = next to the MEM: shifters, then selects, then permuter and
+// distributor, then the rest. Units of one group share one SR position, so the outputs of a
+// shifter pair (and of the two selects) stay aligned for any SXM width [A].
+inline int sxm_group(int role) { return role < kSxmSelA ? 0 : role < kSxmPerm ? 1 : role < kSxmTransA ? 2 : 3; }
 // Instruction text [patent col. 10: 8-bit opcode for NOP, 32-bit (or 8-bit) discrete
 // instructions; exact encoding Ours]: NOP = 1 byte, every other instruction (incl. Repeat and
 // Ifetch) = 4 bytes. Each IQ holds 640 bytes = two 320-byte vectors [patent col. 12].
@@ -148,7 +172,8 @@ int channel_of(int iq, int way);
 // ---------------------------------------------------------------------------------------------
 // Floorplan: one row of the chip, West edge = position 0.
 //   MXM_W | SXM_W (4 positions) | MEM_W43 .. MEM_W0 | VXM | MEM_E0 .. MEM_E43 | SXM_E | MXM_E
-// [P] order from Fig. 2/4; [A] one SR hop per slice and 4 hops across the SXM.
+// [P] order from Fig. 2/4; [A] one SR hop per slice and 4 hops across the SXM (one per unit group,
+// see sxm_group).
 // Global MEM slice id g: West slices 0..43 (g = index), East slices 44..87 (g = 44 + index).
 // Index 0 is next to the VXM, 43 next to the SXM/MXM.
 // ---------------------------------------------------------------------------------------------
@@ -212,6 +237,17 @@ struct LatencyTable {
     // the compute chain (ABC -> IW), not on the weight-load chain (IW -> LW), so it is hidden when a
     // round is short and the plane is waiting for its next tile anyway.
     Lat mxm_drain{20, 0, 1, "A", "IW waits for the last ABC to leave the array (= ABC d_func 20); not fitted"};
+    // SXM. The paper gives no SXM timing, so every value is [A]. A lane shift or a permute moves
+    // data between superlanes, which run one cycle apart (Fig. 6), so like the MXM reduction the
+    // result is released once the last superlane has it: 20. It is the same for every shift
+    // amount, so the North, South and unshifted copies of one vector leave the SXM together.
+    // Select, distribute, transpose and rotate stay inside a superlane: 1.
+    Lat sxm_shift{20, 0, 1, "A", "default: lane shift crosses superlanes (= stagger + 1, like ABC)"};
+    Lat sxm_select{1, 0, 1, "A", "default: lane-local mux"};
+    Lat sxm_permute{20, 0, 1, "A", "default: 320-lane permute crosses superlanes (= stagger + 1)"};
+    Lat sxm_distribute{1, 0, 1, "A", "default: remap inside a superlane"};
+    Lat sxm_rotate{1, 0, 1, "A", "default: remap inside a superlane"};
+    Lat sxm_transpose{1, 0, 1, "A", "default: 16x16 inside a superlane"};
     Lat icu_ifetch{1, 0, 1, "Ours", "Ifetch: one 320 B vector per issue; chunk j lands j cycles later"};
     int sync_cycles = 35;   // [P] p.152 Notify->Sync, program preamble
     int stagger = 19;       // [P] Fig. 6: superlane 19 finishes 19 cycles after superlane 0
@@ -308,7 +344,7 @@ struct Program {
 
 // Per-cycle activity counters for the power-style plot.
 struct Activity {
-    std::vector<std::uint8_t> abc, lw, vxm, mem_read, mem_write, sr_write;
+    std::vector<std::uint8_t> abc, lw, vxm, sxm, mem_read, mem_write, sr_write;
     void bump(std::vector<std::uint8_t>& v, std::int64_t cycle, int n = 1);
 };
 
@@ -318,6 +354,11 @@ public:
 
     std::vector<Vector>& mem(int g) { return mem_[static_cast<std::size_t>(g)]; }
     void run(const Program& prog);
+    // SXM maps, programmed before the run ("a programmed bijection", p.153); Instruction::map_id
+    // picks one. Permute sends lane i to lane permute_maps[id][i]. Distribute fills lane j of
+    // every superlane from lane distribute_maps[id][j] of the same superlane (-1 = zero fill).
+    std::vector<std::array<std::uint16_t, kLanes>> permute_maps;
+    std::vector<std::array<std::int8_t, 16>> distribute_maps;
 
     std::int64_t last_cycle = 0;           // last cycle anything happened (superlane 0)
     std::uint64_t violations = 0;
@@ -361,12 +402,14 @@ private:
     void land_writes(std::int64_t before);   // apply writes that land in a cycle < before
     void read_check(std::int64_t cycle, int q, int g, int addr);
     void exec_vxm(std::int64_t cycle, int q, const SimInstr& si, int r);
+    void exec_sxm(std::int64_t cycle, int q, const SimInstr& si, int r);
 
     const Floorplan& fp_;
     const LatencyTable& lat_;
     DiagStreams sr_;
     std::vector<std::vector<Vector>> mem_;
     std::array<Plane, kPlanes> planes_;
+    std::vector<std::array<Vector, 4>> sel_prior_;   // per SXM IQ: last Select output ("old data", Fig. 8)
     static constexpr int kEmitRing = 64;
     std::array<std::vector<Emit>, kEmitRing> emits_;
     std::size_t pending_emits_ = 0;

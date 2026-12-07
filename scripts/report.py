@@ -13,7 +13,8 @@ import statistics
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from plots import drain_cycles, iw_cycles, iw_note, load_paper, load_roofline, pair_with_paper, read_csv  # noqa: E402
+from plots import (OP_NAMES, _used, drain_cycles, iw_cycles, iw_note, llama_operators, load_paper,  # noqa: E402
+                   load_roofline, pair_with_paper, read_csv)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PEAK = 4 * 2 * 320 * 320 / 1000.0   # TOPS at 1 GHz, 4 planes
@@ -349,6 +350,111 @@ def main():
       "values. This sweep is ResNet-50 only: the roofline section shows where the swap model does matter.")
     w("")
     w("![latency sensitivity](figures/latency_sensitivity.png)")
+    w("")
+    # ---------------------------------------------------------------- toy Llama
+    stages = read_csv(os.path.join(R, "llama_stages.csv"))
+    ops = llama_operators(R)
+    nl = sum(1 for r in stages if r["stage"].endswith(".norm1"))
+    sm = read_csv(os.path.join(R, "llama_softmax_max.csv"))
+    with_max, no_max = int(sm[0]["cycles"]), int(sm[1]["cycles"])
+    lay = [(int(r["layers"]), int(r["cycles"])) for r in read_csv(os.path.join(R, "llama_layers.csv"))]
+    per_layer = (lay[-1][1] - lay[0][1]) / (lay[-1][0] - lay[0][0])
+    end = sum(int(r["adds"]) for r in stages)
+    SHIFT, SELECT = _used(R, "SXM shift (North / South)"), _used(R, "SXM select")
+    w("## Toy Llama (`make llama`, `results/llama_*.csv`)")
+    w("")
+    w(f"A {nl}-layer Llama-style decoder (d_model 320, 5 heads x 64, FFN 960, vocab 640, random weights), one prefill "
+      f"pass over 64 tokens. It takes **{with_max:,} cycles** ({1e3 * 64 / with_max:,.1f}K tokens/s of prefill at 1 GHz) "
+      "and matches its integer reference bit for bit: every intermediate tensor and every logit, 0 violations. "
+      f"Each extra layer adds about {per_layer:,.0f} cycles (1 to 8 layers: " + ", ".join(f"{c:,}" for _, c in lay) + ").")
+    w("")
+    w("### Softmax maximum on the SXM")
+    w("")
+    w("The softmax subtracts each head's largest score before exp. A head's 64 scores lie across 64 lanes of one "
+      "vector, so this maximum is a cross-lane step, which the VXM and MXM cannot do: it is the one place the "
+      "model needs the SXM. The SXM rotates the scores inside each head's lanes (a South shift and a North shift "
+      "of the same vector, combined by Select, as in the paper's Fig. 8), and the VXM takes the max of the rotated "
+      "and unrotated copies. Rotations by w, 2w and 3w for w = 1, 4, 16 put the head's maximum in all 64 lanes "
+      "after 3 round trips between the VXM and the two SXMs.")
+    w("")
+    w("| softmax | cycles | logit cosine vs fp32 | top-1 agreement vs fp32 |")
+    w("|---|---:|---:|---:|")
+    for r in sm:
+        w(f"| {r['softmax']} | {int(r['cycles']):,} | {r['logit_cosine_vs_fp32']} | {r['top1_agreement_vs_fp32']} |")
+    w("")
+    sc = next(o for o in ops if o[0] == "scores+max")
+    w(f"The maximum costs **{with_max - no_max:,} cycles ({100.0 * (with_max - no_max) / no_max:.1f}%)**, "
+      f"{(with_max - no_max) / nl:,.0f} per layer. Most of that is distance, not SXM work: the scores pipeline is "
+      f"{sc[3]:,.0f} cycles deep, of which {sc[4]['wire']:,.0f} are stream-register hops (each round trip crosses a "
+      f"whole hemisphere twice) and {sc[4]['sxm']:,.0f} are SXM latency. The run without the maximum clips scores "
+      "at 8 instead; it is kept only for this comparison (`llama --no-softmax-max`).")
+    w("")
+    w(f"SXM timing is not in the paper, so it is assumed [A]: a lane shift takes {SHIFT} cycles (it moves data "
+      "between superlanes, which run one cycle apart, the same reasoning as the MXM's 20) and Select takes "
+      f"{SELECT}. The sweep below shows how much those choices matter. All seven SXM instructions of Table I "
+      "run in the simulator and are unit-tested (`src/tests.cpp`, test 9); the model uses shift and select only. "
+      "ResNet's max pool does not use the SXM: in our layout every pixel is its own MEM word, so each of the 9 "
+      "taps is the same lanes of a different word and nothing has to move across lanes. The paper's max pool "
+      "(Fig. 11) needs Transpose16 and Rotate because its layout keeps a spatial dimension inside the word.")
+    w("")
+    w("### Timing breakdown per operator")
+    w("")
+    w("Per-layer operators are averaged over the layers. *adds* is what the operator adds to the end-to-end time "
+      "(operators overlap, so these, not the windows, sum to the run). *depth* is the time one vector takes "
+      "through the operator's deepest pipeline, split into the latency of each unit on its longest chain and the "
+      "stream-register hops between them; an operator streams 64 vectors, so it takes about depth + 64 cycles. "
+      "The counts are instruction issues (one per vector).")
+    w("")
+    w("| operator | adds (cycles) | share of run | depth | MXM | VXM | SXM | MEM | hops | ABC | VXM ops | SXM ops | tiles loaded |")
+    w("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    cnt = {}
+    for r in stages:
+        n = r["stage"]
+        key = n[2:] if n[0].isdigit() and n[1] == "." else n
+        c = cnt.setdefault(key, [0, 0, 0, 0, 0])
+        for i, k in enumerate(("abc", "vxm", "sxm", "lw")):
+            c[i] += int(r[k])
+        c[4] += 1
+    tot_w = tot_d = 0
+    for name, pl, adds, depth, split, _ in ops:
+        c = cnt[name]
+        w(f"| {OP_NAMES.get(name, name)}{'' if pl else ' (once)'} | {adds:,.0f} | {100.0 * adds * (nl if pl else 1) / end:.0f}% | "
+          f"{depth:,.0f} | {split['mxm']:.0f} | {split['vxm']:.0f} | {split['sxm']:.0f} | {split['mem']:.0f} | {split['wire']:.0f} | "
+          f"{c[0] / c[4]:,.0f} | {c[1] / c[4]:,.0f} | {c[2] / c[4]:,.0f} | {c[3] / c[4]:.0f} |")
+        tot_w += split["wire"]
+        tot_d += depth
+    w("")
+    att = sum(a for n, pl, a, *_ in ops if n in ("q,k+rope", "K tile", "V^T", "scores+max", "softmax", "A.V + O"))
+    mlp = sum(a for n, pl, a, *_ in ops if n in ("gate,up", "SiLU", "down"))
+    nrm = sum(a for n, pl, a, *_ in ops if n in ("norm1", "norm2"))
+    layer = att + mlp + nrm
+    w(f"One layer is {layer:,.0f} cycles: attention {att:,.0f} ({100 * att / layer:.0f}%), the MLP {mlp:,.0f} "
+      f"({100 * mlp / layer:.0f}%), the two RMSNorms {nrm:,.0f} ({100 * nrm / layer:.0f}%). Across the operators, "
+      f"{100 * tot_w / tot_d:.0f}% of pipeline depth is stream-register hops and the rest is unit latency: with only "
+      "64 vectors per operator the program is limited by distance on the chip, not by the MXM or VXM. "
+      f"The run ends at program cycle {end:,}; the Sync preamble and superlane stagger bring it to {with_max:,}.")
+    w("")
+    w("![llama breakdown](figures/llama_breakdown.png)")
+    w("")
+    w("![llama timeline](figures/llama_timeline.png)")
+    w("")
+    w("### Latency sensitivity (toy Llama, `results/llama_sensitivity.csv`)")
+    w("")
+    lrows = read_csv(os.path.join(R, "llama_sensitivity.csv"))
+    lbase = int(lrows[0]["baseline_cycles"])
+    w("| value | tag | assumed | halved | doubled |")
+    w("|---|---|---:|---:|---:|")
+    for r in lrows:
+        if int(r["swing_cycles"]) < 15:
+            continue
+        unit = " hops" if r["unit"] == "hops" else ""
+        dl = lambda c: "n/a" if not c else f"{int(c) - lbase:+,} ({100.0 * (int(c) - lbase) / lbase:+.1f}%)"
+        w(f"| {r['instruction']} | {r['tag']} | {r['assumed']}{unit} | {dl(r['half_cycles'])} | {dl(r['double_cycles'])} |")
+    w("")
+    w(f"Values that move the run by fewer than 15 cycles are left out (all {len(lrows)} are in the CSV). "
+      "Every run is bit-exact.")
+    w("")
+    w("![llama sensitivity](figures/llama_sensitivity.png)")
     w("")
     out = os.path.join(R, "REPORT.md")
     with open(out, "w") as f:

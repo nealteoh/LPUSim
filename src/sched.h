@@ -65,7 +65,7 @@ struct POp {
     // Trace info
     std::string label;
     int layer = -1;
-    char kind = '?';            // R read, G gather, W write, M map read, L LW, I IW, A ABC, V vxm
+    char kind = '?';            // R read, G gather, W write, M map read, L LW, I IW, A ABC, V vxm, S sxm
 
     // Filled in by the scheduler
     int phase = 0;

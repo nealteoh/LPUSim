@@ -86,6 +86,20 @@ time). The drain has the widest range, -358 to +1,713 cycles (doubling it to 40 
 followed by the SXM width (-225 to +379). Every other value moves ResNet-50 by under 1%.
 Latencies are whole cycles, so a 1-cycle value has no halved run. Table: `results/REPORT.md`.
 
+### Toy Llama (`results/figures/llama_breakdown.png`, `llama_timeline.png`)
+
+A 2-layer Llama-style decoder (d_model 320, 5 heads x 64, FFN 960, vocab 640), 64-token prefill,
+runs in 6,374 cycles and matches its integer reference bit for bit (`make llama`).
+
+* **Softmax maximum on the SXM.** The softmax subtracts each head's largest score before exp. That
+  maximum is across lanes, so it is the one step that needs the SXM: lane shifts and Select rotate
+  the scores inside each head's 64 lanes, and the VXM takes the max. It costs 867 cycles (15.7%;
+  5,507 without it), mostly stream-register distance: three round trips between the VXM and the SXMs.
+  SXM latencies are assumed [A] (lane shift 20 cycles, Select 1); doubling the shift costs 1.9%.
+* **Timing breakdown.** `results/REPORT.md` has cycles, instruction counts and pipeline depth per
+  operator. Attention is 63% of a layer, the MLP 21%, the RMSNorms 16%. 79% of pipeline depth is
+  stream-register hops: with 64 vectors per operator the run is limited by distance, not by the MXM.
+
 ## Reproduce everything (one command)
 
 Needs a C++17 compiler, `make`, and Python 3 with matplotlib (`python3 -m pip install -r requirements.txt`).
@@ -104,8 +118,8 @@ The default build dir is `./build`, or `~/.cache/lpusim-build` when the checkout
 spaces (as under Google Drive's "My Drive"), because make cannot build targets in such a path.
 
 `make` runs `scripts/reproduce.sh`, which regenerates the latency CSV from the xlsx, builds, runs
-both test suites, ResNet-50/101/152, the three sensitivity runs, both roofline sweeps and the
-latency sweep, then draws the four charts in `results/figures/` and writes **`results/REPORT.md`**, which holds every number in
+both test suites, ResNet-50/101/152, the three sensitivity runs, the roofline sweeps, the latency
+sweep and the toy-Llama runs, then draws the charts in `results/figures/` and writes **`results/REPORT.md`**, which holds every number in
 this README. It exits non-zero if a test fails or any run has a violation, an IQ underflow or a
 logits mismatch. It takes about a minute (the runs go in parallel; logs in `results/logs/`).
 
@@ -113,7 +127,7 @@ Single runs (from `src/`, where the default `../planning` and `../results` paths
 
 ```
 make B=/tmp/lpu-build && cd src
-/tmp/lpu-build/tests                 # timing-model unit tests (read/write, streaming add, conflicts)
+/tmp/lpu-build/tests                 # timing-model unit tests (read/write, streaming add, conflicts, VXM fp32, SXM)
 /tmp/lpu-build/tests_layers          # 10 layer tests: matmul, partial sums, max pool, 3x3, bottleneck, stem, FC
 /tmp/lpu-build/resnet --depth 50                       # writes ../results/resnet50_*
 /tmp/lpu-build/resnet --depth 50 --lat vxm_add=2       # override one latency (sensitivity)
@@ -161,7 +175,8 @@ The other `src/` files are listed without the `src/` prefix above.
     SRAM banks". The bank rule still applies.
   * MXM [Ours]: 3 IQs per plane, `lw`, `iw` and `abc`. LW for the next tile streams while ABC
     runs; IW (1 cycle [A], issued no sooner than 20 cycles after the plane's last ABC) goes between them.
-  * VXM: one IQ per ALU. SXM: 14 IQs per side, empty for ResNet-50 (no SXM op is modeled yet).
+  * VXM: one IQ per ALU. SXM [Ours]: 14 IQs per side, one per unit (4 lane shifters, 2 selects,
+    permuter, distributor, 2 transposers, rotate, 3 unused); empty for ResNet-50.
   * Every IQ other than MEM is single-issue [Ours].
 * Latencies: MEM Read 1, Write 1 (issue to readable), Gather 2 [A]; VXM add 1, mul 2, convert 1, relu 1, max 1 [A];
   MXM LW 1 per issue, IW 1 [A] after a 20-cycle drain [A] (not fitted), ABC 20 [I]; Sync preamble 35 cycles [P]; superlane stagger 19 [P].
@@ -207,7 +222,7 @@ change, for these reasons:
 * **MXM:** moving IW to its own IQ frees nothing. IW already had to wait for its LW to finish and for the
   previous ABC to end, and the next LW had to wait for that IW. Those per-plane bounds, not
   queue sharing, set the timing.
-* **SXM:** these IQs are new but unused.
+* **SXM:** these IQs are unused by ResNet (the toy Llama's softmax uses the shifters and selects).
 * **Entries:** splitting LW and IW onto separate IQs adds entries, because each needs its own NOP
   gaps. An IW that directly followed its LW used to need none.
 
@@ -239,8 +254,11 @@ Set `LPU_SCHED_DEBUG=<pipeline name prefix>` to see why a pipeline was delayed.
   bit-exact agreement with the golden model.
 * `resnetNN_activity.csv` counts per-cycle unit activity; it is not a power model, and no power
   figure is generated.
-* No SXM ops are used (no transposes or shifts are needed by this lowering). The 28 SXM IQs exist,
-  and their latencies are filled in the xlsx [A], but the simulator does not execute SXM ops yet.
+* ResNet uses no SXM op. Every pixel is its own MEM word, so each max-pool tap is the same lanes of
+  another word and nothing moves across lanes. The paper's max pool (Fig. 11) uses Transpose16 and
+  Rotate because its layout keeps a spatial dimension inside the word; we have not reproduced that
+  layout. The simulator does execute all seven SXM instructions (unit test 9), with assumed [A]
+  latencies; Rotate's exact semantics are also assumed, because the paper only names it.
 * A single MEM store must be at most 4095 words (one bank), which caps the roofline sweep at M = 2048.
 * The utilization of 20% of the 4-plane peak reflects the 64- and 128-channel layers, which fill
   only part of the 320 lanes.

@@ -294,6 +294,7 @@ std::int64_t Scheduler::place(Pipeline& p, bool commit) {
         if (width >= 16) { b = {0, 16}; }
         else if (width == 4) { for (int s = 28; s >= 0; s -= 4) b.push_back(s); }
         else if (width == 2) { for (int s = 30; s >= 0; s -= 2) b.push_back(s); }
+        else if (width > 4) { for (int s = 32 - width; s >= 0; --s) b.push_back(s); }   // SXM rotate: 9 streams
         else { for (int s = 31; s >= 0; --s) b.push_back(s); }
         return b;
     };

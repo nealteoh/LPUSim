@@ -41,14 +41,14 @@ MXM,ABC (matmul),int8,20,0,1 per vector,yes,1,1 stream,SG4 (int32),yes,reads wei
 MXM,ABC (matmul),fp16,20,0,1 per vector,yes,1,2 streams,SG4 (fp32),yes,reads weights (2 planes),I,ISCA 2022; HC34,K=160 for fp16
 MXM,ACC,int32,1,0,1,yes,1,2 x SG4,SG4,yes,partial sum,A,"mxm-design-decisions.md T6, S7",
 MXM,ACC,fp32,1,0,1,yes,1,2 x SG4,SG4,yes,partial sum,A,"mxm-design-decisions.md T6, S7",
-SXM,Shift up N,int8,,,,,,1 stream,1 stream,yes,,,Table I p.149; p.153,
-SXM,Shift down N,int8,,,,,,1 stream,1 stream,yes,,,Table I p.149; p.153,
-SXM,Select,int8,,,,,,2 streams,1 stream,yes,,,Table I p.149; p.153,
-SXM,Permute map,int8,,,,,,1 stream,1 stream,yes,,,Table I p.149; p.153,
-SXM,Distribute map,int8,,,,,,1 stream,1 stream,yes,,,Table I p.149; p.153,
-SXM,Rotate 3x3,int8,,,,,,TBD (3x3 block),9 streams,yes,,,Table I p.149; p.153,
-SXM,Rotate 4x4,int8,,,,,,TBD (4x4 block),16 streams,yes,,,Table I p.149; p.153,
-SXM,Transpose sg16,int8,,,,,,16 streams,16 streams,yes,,,Table I p.149; p.153,
+SXM,Shift up N,int8,20,0,1,yes,1,1 group (1 or 4 streams),1 group,yes,SXM north shifter A or B,A,"Table I p.149; p.153, Fig. 8; timing ours (6 Dec 2026)","ASSUMPTION: the paper gives no SXM timing. The result moves between superlanes, which run one cycle apart (Fig. 6), so it is released once the last superlane has it: 20 = stagger + 1, the same reasoning as ABC. The same for every N, so the North, South and unshifted copies of one vector leave the SXM together. out[i] = in[i - N], zero fill."
+SXM,Shift down N,int8,20,0,1,yes,1,1 group (1 or 4 streams),1 group,yes,SXM south shifter A or B,A,"Table I p.149; p.153, Fig. 8; timing ours (6 Dec 2026)","ASSUMPTION: the paper gives no SXM timing. The result moves between superlanes, which run one cycle apart (Fig. 6), so it is released once the last superlane has it: 20 = stagger + 1, the same reasoning as ABC. Same value as Shift up N (the simulator reads the Shift up N row for both). out[i] = in[i + N], zero fill."
+SXM,Select,int8,1,0,1,yes,1,up to 3 groups + selection stream,1 group,yes,SXM select A or B,A,"Table I p.149; p.153, Fig. 8; timing ours (6 Dec 2026)","ASSUMPTION: the paper gives no SXM timing. Stays inside a superlane, so 1 cycle like a VXM int op. Per lane the selection stream picks 0 unshifted, 1 North, 2 South, 3 previous output (Fig. 8)."
+SXM,Permute map,int8,20,0,1,yes,1,1 group,1 group,yes,SXM permuter; programmed map,A,"Table I p.149; p.153, Fig. 8; timing ours (6 Dec 2026)","ASSUMPTION: the paper gives no SXM timing. The result moves between superlanes, which run one cycle apart (Fig. 6), so it is released once the last superlane has it: 20 = stagger + 1, the same reasoning as ABC. Bijection on the 320 lanes."
+SXM,Distribute map,int8,1,0,1,yes,1,1 group,1 group,yes,SXM distributor; programmed map,A,"Table I p.149; p.153, Fig. 8; timing ours (6 Dec 2026)","ASSUMPTION: the paper gives no SXM timing. Stays inside a superlane, so 1 cycle like a VXM int op. One 16-lane map with replication or zero fill, applied in every superlane."
+SXM,Rotate 3x3,int8,1,0,1,yes,1,1 stream (3x3 block per superlane),9 streams,yes,SXM rotate unit,A,"Table I p.149; p.153, Fig. 8; timing ours (6 Dec 2026)","ASSUMPTION: the paper gives no SXM timing. Stays inside a superlane, so 1 cycle like a VXM int op. Semantics also assumed: output k = the block rolled by (k / 3) rows and (k % 3) columns. Not used by any model yet."
+SXM,Rotate 4x4,int8,1,0,1,yes,1,1 stream (4x4 block per superlane),16 streams,yes,SXM rotate unit,A,"Table I p.149; p.153, Fig. 8; timing ours (6 Dec 2026)","ASSUMPTION: the paper gives no SXM timing. Stays inside a superlane, so 1 cycle like a VXM int op. Same value as Rotate 3x3 (the simulator reads that row for both). Not used by any model yet."
+SXM,Transpose sg16,int8,1,0,1,yes,1,16 streams,16 streams,yes,"SXM transposer A or B (two per SXM, p.153)",A,"Table I p.149; p.153, Fig. 8; timing ours (6 Dec 2026)","ASSUMPTION: the paper gives no SXM timing. Stays inside a superlane, so 1 cycle like a VXM int op. Per superlane: out stream s, lane j = in stream j, lane s. Not used by any model yet."
 C2C,Deskew,,,,,,,,,,,,Table I p.149,out of scope: stub
 C2C,Send,,,,,,,,,,,,Table I p.149,out of scope: stub
 C2C,Receive,,,,,,,,,,,,Table I p.149,out of scope: stub

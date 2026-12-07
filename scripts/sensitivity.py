@@ -65,6 +65,8 @@ def main():
         params = [("sxm_hops", "SXM crossing", hops, "hops", "A")]
         for r in used:
             if "A" in r["tag"].split("/"):      # [A], or part [A] such as A/P
+                if r["op"].startswith("SXM"):
+                    continue    # ResNet issues no SXM instruction; the toy-Llama sweep covers these
                 if r["op"] not in OPS:
                     sys.exit(f"error: no --lat name known for {r['op']}; add it to OPS in scripts/sensitivity.py")
                 params.append((*OPS[r["op"]], int(r["d_func"]), "cycles", r["tag"]))

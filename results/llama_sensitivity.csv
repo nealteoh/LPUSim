@@ -1,17 +1,19 @@
 key,instruction,tag,unit,assumed,baseline_cycles,half_cycles,double_cycles,swing_cycles
-sxm_hops,SXM crossing,A,hops,4,5507,5419,5683,264
-vxm_fp_func,"VXM exp, tanh, rsqrt",A,cycles,8,5507,5470,5597,127
-vxm_mul,VXM int mul,A,cycles,2,5507,5485,5554,69
-vxm_fp_mul,VXM fp32 mul,A,cycles,3,5507,,5576,69
-mem_read,MEM read,A,cycles,1,5507,,5527,20
-vxm_convert,VXM int convert,A,cycles,1,5507,,5523,16
-vxm_fp_cvt,VXM int/fp32 convert,A,cycles,1,5507,,5522,15
-vxm_add,VXM int add,A,cycles,1,5507,,5520,13
-mxm_drain,MXM drain before a swap,A,cycles,20,5507,5504,5517,13
-vxm_max,VXM int max,A,cycles,1,5507,,5514,7
-mxm_iw,MXM install weights (IW),A,cycles,1,5507,,5513,6
-mem_gather,MEM gather,A,cycles,2,5507,5506,5509,3
-vxm_fp_minmax,VXM fp32 min/max,A,cycles,1,5507,,5509,2
-mxm_lw,MXM load weights (LW),A,cycles,1,5507,,5509,2
-mem_write,MEM write,A,cycles,1,5507,,5508,1
-vxm_fp_add,VXM fp32 add,A,cycles,3,5507,,5506,1
+sxm_hops,SXM crossing,A,hops,4,6374,6274,6562,288
+sxm_shift,SXM lane shift,A,cycles,20,6374,6314,6494,180
+vxm_fp_func,"VXM exp, tanh, rsqrt",A,cycles,8,6374,6336,6459,123
+vxm_mul,VXM int mul,A,cycles,2,6374,6352,6420,68
+vxm_fp_mul,VXM fp32 mul,A,cycles,3,6374,,6436,62
+mem_read,MEM read,A,cycles,1,6374,,6397,23
+vxm_max,VXM int max,A,cycles,1,6374,,6393,19
+vxm_fp_cvt,VXM int/fp32 convert,A,cycles,1,6374,,6392,18
+vxm_add,VXM int add,A,cycles,1,6374,,6391,17
+vxm_convert,VXM int convert,A,cycles,1,6374,,6389,15
+mxm_drain,MXM drain before a swap,A,cycles,20,6374,6373,6380,7
+sxm_select,SXM select,A,cycles,1,6374,,6380,6
+mem_gather,MEM gather,A,cycles,2,6374,6373,6376,3
+mxm_lw,MXM load weights (LW),A,cycles,1,6374,,6376,2
+mxm_iw,MXM install weights (IW),A,cycles,1,6374,,6376,2
+mem_write,MEM write,A,cycles,1,6374,,6375,1
+vxm_fp_add,VXM fp32 add,A,cycles,3,6374,,6373,1
+vxm_fp_minmax,VXM fp32 min/max,A,cycles,1,6374,,6374,0

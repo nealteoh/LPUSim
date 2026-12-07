@@ -1,5 +1,5 @@
 // llama.h - lowers the toy Llama (llama_model.h) onto the LPU, using the same scheduler, simulator
-// and Ifetch planner as the ResNet compiler. No SXM op is used (see ARCHITECTURE.md for the rules):
+// and Ifetch planner as the ResNet compiler (see ARCHITECTURE.md for the rules):
 //  * one 320-byte MEM word per token per 320 channels;
 //  * matrices that only exist at run time (K, X, V^T) are written 16-way interleaved into MEM (row r
 //    in slice r % 16) and then LW'd like any weight tile. Rows are (head, token) = head * 64 + token:
@@ -8,6 +8,11 @@
 //      A.V     ABC(p_t) on the V^T tile
 //  * lane sums (RMSNorm, softmax) are ABCs on an all-ones tile, two int8 digits at a time
 //    (value = 256 hi + lo; lo is byte plane 0 of the int32 edge).
+//  * the softmax maximum is the one cross-lane step that is not a sum, so it uses the SXM: the 64
+//    scores of a head are rotated inside the head's lanes (South shift + North shift + Select,
+//    Fig. 8) and max'ed with the unrotated vector in the VXM. Rotations by w, 2w and 3w lanes for
+//    w = 1, 4, 16 (w on the West SXM next to the unrotated copy, 2w and 3w on the East SXM) leave
+//    the head's maximum in all 64 lanes after three round trips.
 // Streams cannot buffer, so a value used twice with different delays is read (or recomputed) twice.
 #pragma once
 
@@ -28,7 +33,18 @@ struct Buf { std::vector<int> slices; int bank = 0, base = 0, n = 0; };
 // 320 x 320 tile: row f in slice f % 16, word base + (f / 16) % words_per_slice.
 struct Tile { std::vector<int> slices; int bank = 0, base = 0, words = kSuperlanes; bool west = true; int id = -1; };
 
-struct StageStat { std::string name; std::int64_t first = INT64_MAX, last = 0; std::uint64_t abc = 0; };
+// Per stage: first / last cycle of its pipelines, and instruction issues (vectors) per unit.
+// lw counts whole tiles loaded for the stage; their 16 x 20 MEM reads are in mem_read.
+// depth_* describe the stage's deepest pipeline: the cycles its first vector takes from the first
+// instruction to the last result, split along the longest chain of instructions into the d_func
+// of each unit and the stream-register hops between them. A stage of n vectors then takes about
+// depth + n cycles, because the vectors follow each other one cycle apart.
+struct StageStat {
+    std::string name;
+    std::int64_t first = INT64_MAX, last = 0;
+    std::uint64_t abc = 0, vxm = 0, sxm = 0, mem_read = 0, mem_write = 0, lw = 0;
+    int depth = 0, depth_mem = 0, depth_vxm = 0, depth_mxm = 0, depth_sxm = 0, depth_wire = 0, vectors = 0;
+};
 
 class LlamaCompiler : public comp::TextAllocator {
 public:
@@ -64,6 +80,11 @@ private:
     // pipeline building
     Pipe pipe(const std::string& name, int n);
     int rd(Pipe& P, const Buf& b, int pref = 0, int off = 0);
+    int rd_const(Pipe& P, const Buf& b);                                  // one word, read for every vector
+    int rd32(Pipe& P, const Buf& b);                                      // int32: 4 byte planes -> SG4
+    void wr32(Pipe& P, int e, const Buf& b);
+    int sx(Pipe& P, bool west, int role, Opcode op, int imm, const std::array<int, 4>& in, int width);
+    int head_rotate(Pipe& P, int e, int w, bool west, int set, const Buf* sel);
     int vx(Pipe& P, Opcode op, int ea, int wa, int eb, int wb, int wout, std::int32_t imm,
            DataType in = DataType::Int8, DataType out = DataType::Int8, int suba = 0);
     int fx(Pipe& P, Opcode op, int ea, int eb = -1, float imm = 0);       // fp32 op
@@ -75,6 +96,7 @@ private:
     void wr(Pipe& P, int e, const Buf& b, int sub = 0);
     void wr_tile(Pipe& P, int e, const Tile& t, int row0);
     void place(Pipe& P);
+    void note(const sched::Pipeline& p, bool timed);
 
     // layers
     void embed(const std::vector<int>& tokens);
@@ -96,7 +118,8 @@ private:
     int next_tile_ = 0, flip_ = 0;
     std::map<int, Tile> tiles_;
     Tile ones_, block_;
-    Buf x_, causal_, vmask_, cos_, sin_;
+    Buf x_, cbias_, causal_, vmask_, cos_, sin_;
+    std::vector<Buf> rot_w_, rot_e_;        // Select codes of the head rotations, West / East SXM
     std::map<std::string, Buf> out_;        // name -> buffer for compare()
     std::map<std::string, Tile> out_tile_;
     std::vector<Buf> logits_;

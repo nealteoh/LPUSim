@@ -50,6 +50,19 @@ inline POp make_vxm(Opcode op, int n, int imm = 0, int m0 = 0) {
     return o;
 }
 
+// SXM op on unit `role` (sim::SxmRole) of the West or East SXM.
+inline POp make_sxm(bool west, int role, Opcode op, int n, int imm = 0, int map_id = 0) {
+    POp o;
+    o.queue = sim::q_sxm_unit(west, role);
+    o.ins.in.opcode = op;
+    o.ins.in.imm = imm;
+    o.ins.in.map_id = static_cast<std::uint8_t>(map_id);
+    o.n = n;
+    o.kind = 'S';
+    o.label = opcode_name(op);
+    return o;
+}
+
 inline bool check(const std::string& name, bool ok, const std::string& detail) {
     std::printf("[%s] %s\n       %s\n", ok ? "PASS" : "FAIL", name.c_str(), detail.c_str());
     return ok;
