@@ -165,12 +165,13 @@ std::vector<float> float_run(const Net& N, const std::vector<int>& tok) {
         std::vector<float> a(U(kT * kD), 0.0f);
         for (int h = 0; h < kHeads; ++h)
             for (int t = 0; t < kT; ++t) {
-                float w[kT], sum = 0;
+                float w[kT], sum = 0, mx = -INFINITY;
                 for (int f = 0; f <= t; ++f) {
                     float s = 0;
                     for (int i = 0; i < 64; ++i) s += q[U(t * kD + h * 64 + i)] * k[U(f * kD + h * 64 + i)];
-                    sum += w[f] = std::exp(s / 8.0f);
+                    mx = std::max(mx, w[f] = s / 8.0f);
                 }
+                for (int f = 0; f <= t; ++f) sum += w[f] = std::exp(w[f] - mx);
                 for (int f = 0; f <= t; ++f)
                     for (int i = 0; i < 64; ++i) a[U(t * kD + h * 64 + i)] += w[f] / sum * v[U(f * kD + h * 64 + i)];
             }
@@ -257,19 +258,30 @@ Golden golden(Net& N, const std::vector<int>& tok, bool calib) {
         T.vt.assign(U(kD * kD), 0);
         for (int d = 0; d < kD; ++d)
             for (int f = 0; f < kT; ++f) at(T.vt, d, (d / kHeadDim) * kT + f, kD) = static_cast<std::int8_t>(at(v, f, d, kD));
-        // scores and softmax
+        // scores and softmax, max subtracted: z = s * c_score; m = per (t, h) max over f <= t of
+        // sat8(round(z * 4)) (the max on a quarter grid, from the token-major Q-tile pass);
+        // e = round(exp(min(z - m / 4, clip)) * c_exp), so the largest e is about c_exp.
         if (calib) L.c_score = sq8 * sk8 * (128.0f / 127.0f) * (128.0f / 127.0f) / std::sqrt(static_cast<float>(kHeadDim));
+        T.mx.assign(U(kD), 0);
         T.ehi.resize(U(kT * kD));
         T.elo.resize(U(kT * kD));
         T.p.resize(U(kT * kD));
         std::vector<I64> acc(U(kT * kD), 0);
         for (int t = 0; t < kT; ++t)
             for (int h = 0; h < kHeads; ++h) {
-                std::int32_t e[kT], sum = 0;
+                float z[kT];
+                int m = -128;
                 for (int f = 0; f < kT; ++f) {
                     std::int32_t s = 0;
                     for (int i = 0; i < kHeadDim; ++i) s += at(T.q, t, h * kHeadDim + i, kD) * at(T.k, f, h * kHeadDim + i, kD);
-                    e[f] = static_cast<std::int32_t>(std::nearbyint(std::exp(std::min(static_cast<float>(s) * L.c_score, kClip)) * N.c_exp));
+                    z[f] = static_cast<float>(s) * L.c_score;
+                    if (f <= t) m = std::max(m, int(f2i8(z[f] * kMaxGrid)));
+                }
+                T.mx[U(h * kT + t)] = static_cast<std::int8_t>(m);
+                const float neg_m = static_cast<float>(m) * (-1.0f / kMaxGrid);
+                std::int32_t e[kT], sum = 0;
+                for (int f = 0; f < kT; ++f) {
+                    e[f] = static_cast<std::int32_t>(std::nearbyint(std::exp(std::min(z[f] + neg_m, kClip)) * N.c_exp));
                     if (f > t) e[f] = 0;
                     sum += e[f];
                     const int hi = (e[f] + 128) >> 8;

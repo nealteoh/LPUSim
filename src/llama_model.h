@@ -7,10 +7,13 @@
 //   linear    y = sat8((sum W x * Ma + res * Mr + 2^(S-1)) >> S), int32
 //   RMSNorm   n = sat8(round((f(x) * rsqrt(f(max(sum x^2, 1)))) * c_norm))   (gain = 1; would fold into weights)
 //   RoPE      q' = sat8((q * cos8 + rot(q) * sin8 + 64) >> 7)
-//   softmax   e = round(exp(min(f(q'.k') * c_score, clip)) * c_exp) * mask
+//   softmax   z = f(q'.k') * c_score;  m = max over f <= t of sat8(round(z * 4))   (per token, head)
+//             e = round(exp(min(z + f(m) * -0.25, clip)) * c_exp) * mask
 //             r = rsqrt(f(max(sum e, 1)));  p = sat8(round((f(e) * (r * r)) * 128))
 //   SwiGLU    h = sat8(round((tanh(f(g) * c_tanh) + 1) * (f(g * u) * c_glu)))
-// Softmax has no max subtraction: e is 15-bit fixed point and scores are clipped from above.
+// Softmax subtracts the row max, taken on a grid of 1/4 (int8, so the scaled scores' max must lie
+// in [-32, 31.75]); z - m/4 <= 1/8, so clip = 1/8 only acts if the max saturates. e is 15-bit fixed
+// point and the largest e of a row is about c_exp = 32639 / exp(clip).
 #pragma once
 
 #include <cstdint>
@@ -24,7 +27,8 @@ namespace llama {
 
 inline constexpr int kD = 320, kHeads = 5, kHeadDim = 64, kT = 64, kHidden = 960, kVocab = 640;
 static_assert(kHeads * kHeadDim == kD && kHeads * kT == kD, "one vector holds all heads' scores");
-inline constexpr float kClip = 8.0f;
+inline constexpr float kMaxGrid = 4.0f;   // softmax max is round(z * kMaxGrid) / kMaxGrid
+inline constexpr float kClip = 0.5f / kMaxGrid;
 
 using Mat = std::vector<std::int8_t>;   // row-major [rows][cols]
 
@@ -48,7 +52,8 @@ struct Net {
 };
 
 // Everything the simulator run is compared against: [kT][cols] int8, except vt = [320][320].
-struct LayerTrace { Mat n1, q, k, vt, ehi, elo, p, at, x1, n2, g, u, h, x2; };
+// mx = [320] softmax max, lane (h, t) = head h, query t (token-major, as the Q-tile pass makes it).
+struct LayerTrace { Mat n1, q, k, vt, mx, ehi, elo, p, at, x1, n2, g, u, h, x2; };
 struct Golden {
     std::vector<LayerTrace> layers;
     Mat x0, nf;

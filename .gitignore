@@ -223,4 +223,5 @@ results/**/*_trace.csv
 results/**/*_activity.csv
 results/**/*_iqfill.csv
 results/logs/
+results/*.npz
 results/viz/

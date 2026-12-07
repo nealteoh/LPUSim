@@ -170,4 +170,12 @@ The golden model defines every rounding; the run must match all intermediates an
   fp32 immediates, like the int ones, are carried by the simulator and not packed in the 32-bit text.
 * Golden and simulator call the same libm exp / tanh, so the check does not test a hardware
   approximation of them.
-* Softmax does not subtract the maximum: scores are clipped at 8 and exp is 15-bit fixed point.
+* Softmax subtracts the row maximum, still with no SXM op. A second score pass, ABC(k_f) on a Q tile
+  (row (h, t) = q_t on head h), gives the scores token-major: vector f, lane (h, t). The max over keys
+  is then lane-wise: each scaled score is rounded to int8 on a 1/4 grid (keys f > t forced to -128),
+  and a VXM max tree reduces the 64 vectors to one word m. ABC(one-hot t) on a tile whose row (h, f)
+  is m on head h brings m[(h, t)] back to every lane of query t's scores, and the VXM computes
+  `exp(min(z - m/4, 1/8))`. The max is exact to 1/8 (the grid), which is enough: softmax does not
+  depend on the shift, only the fixed point does, and the largest e of every row is now about
+  c_exp = 32,639 / e^(1/8). The int8 grid covers row maxima in [-32, 31.75]; the toy's lie in
+  [2, 7]. Cost: about 450 cycles and 128 ABCs per layer (2 layers: 6,453 cycles, was 5,507).
