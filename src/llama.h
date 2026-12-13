@@ -46,6 +46,7 @@ struct Tile { std::vector<int> slices; int bank = 0, base = 0, words = kSuperlan
 // depth + n cycles, because the vectors follow each other one cycle apart.
 struct StageStat {
     std::string name;
+    int pass = 0;   // 0 = prefill (or the only pass), 1.. = decode steps
     std::int64_t first = INT64_MAX, last = 0;
     std::uint64_t abc = 0, vxm = 0, sxm = 0, mem_read = 0, mem_write = 0, lw = 0;
     int depth = 0, depth_mem = 0, depth_vxm = 0, depth_mxm = 0, depth_sxm = 0, depth_wire = 0, vectors = 0;
@@ -54,7 +55,13 @@ struct StageStat {
 class LlamaCompiler : public comp::TextAllocator {
 public:
     LlamaCompiler(const Net& net, sim::Simulator& loader, sched::Scheduler& sch, const sim::Floorplan& fp);
-    void compile(const std::vector<int>& tokens);
+    // Prefill tokens [0, prefill), then decode the rest one token per pass (prefill = kT: one prefill
+    // pass, the original program). Weights and the per-layer K, X and V^T tiles (the KV cache) are
+    // shared by all passes; every pass gets its own activation buffers. A decode pass starts no
+    // earlier than the cycle the previous pass wrote its logits, as when the next token is the argmax
+    // of those logits. The tokens themselves are given (teacher forcing): the schedule and its cycles do
+    // not depend on which token comes next, only the data do.
+    void compile(const std::vector<int>& tokens, int prefill = kT);
     bool alloc_text(int g, int words, int* bank, int* base, bool commit) override;
 
     // Intermediates after the run, "name" = layer index + "." + field of LayerTrace ("0.n1"),
@@ -64,6 +71,7 @@ public:
     std::vector<std::int32_t> read_logits(sim::Simulator& s) const;   // [kT][vocab], from MEM after the run
 
     std::vector<StageStat> stages;
+    std::vector<std::int64_t> pass_end;   // per pass: the cycle its last logit word is written
     std::uint64_t weight_words = 0, aux_words = 0, runtime_words = 0, text_words = 0;
 
 private:
@@ -104,6 +112,9 @@ private:
     void place(Pipe& P);
     void note(const sched::Pipeline& p, bool timed);
 
+    // one pass over tokens [t0_, t0_ + n_)
+    void pass(const std::vector<int>& tokens);
+    void keep(const std::string& name, const Buf& b) { out_[name].push_back({b, t0_}); }
     // layers
     void embed(const std::vector<int>& tokens);
     Buf rmsnorm(const std::string& name, const Buf& x, float c, int copies, const Tile* xt);
@@ -127,10 +138,23 @@ private:
     Tile ones_, block_;
     Buf x_, cbias_, causal_, causal_t_, onehot_, vmask_, cos_, sin_;
     std::vector<Buf> rot_w_, rot_e_;        // Select codes of the head rotations, West / East SXM
-    std::map<std::string, Buf> out_;        // name -> buffer for compare()
+    struct Seg { Buf b; int t0; };          // a buffer holding tokens t0 .. t0 + b.n - 1
+    std::map<std::string, std::vector<Seg>> out_;   // name -> its buffers, one per pass, for compare()
     std::map<std::string, Tile> out_tile_;
-    std::vector<Buf> logits_;
+    struct Logits { int tile; Buf b; int t0; };
+    std::vector<Logits> logits_;
     std::string stage_;
+    // passes: the tokens of the current pass, and what every pass shares
+    int t0_ = 0, n_ = kT, pass_ = 0;
+    struct LayerCache {
+        bool ready = false;
+        Tile xt, kt, vt, qt, mt, wq, wrq, wk, wrk, wo;
+        Buf wv;
+        std::vector<Tile> tg, tu, td;
+    };
+    std::vector<LayerCache> lc_;
+    std::vector<Tile> head_;
+    Buf table_;
 };
 
 }  // namespace llama

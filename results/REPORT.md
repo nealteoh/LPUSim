@@ -9,7 +9,7 @@ Tests: 22 passed, 0 failed (`results/tests.log`).
 
 ## Validation summary (frozen baseline)
 
-Frozen on 13 Dec 2026 at commit 024887e plus uncommitted changes. We stopped tuning the simulator against the paper here. Later changes are measured against these numbers, and this section is regenerated from the same result files as the rest of the report. All throughput is at 1 GHz. The paper does not state the clock of its measurements.
+Frozen on 13 Dec 2026 at commit 9df5f91. We stopped tuning the simulator against the paper here. Later changes are measured against these numbers, and this section is regenerated from the same result files as the rest of the report. All throughput is at 1 GHz. The paper does not state the clock of its measurements.
 
 | comparison | ours | paper | gap | best explanation |
 |---|---:|---:|---:|---|
@@ -48,9 +48,9 @@ The paper reports only whole-network numbers, so its block costs are inferred. R
 | ResNet-101 | 80,898 | 11,125 | 89.9 us | 12,361 | 14,300 | timing-only projection (106 of 891 weight tiles aliased), 0 violations |
 | ResNet-152 | 113,649 | 7,919 | 126.3 us | 8,799 | 10,700 | timing-only projection (479 of 1251 weight tiles aliased), 0 violations |
 
-ResNet-50 Ifetch: 192 refills (363 text vectors) on 53 of 116 IQs with code; 73.8 KB of 135.0 KB of text fetched from 363 MEM words (363 read-port cycles); 0 underflows, 0 overflows, max IQ fill 637 B of 640; 42,996 IQ entries on 116 of 144 IQs.
+ResNet-50 Ifetch: 184 refills (345 text vectors) on 53 of 116 IQs with code; 73.6 KB of 134.9 KB of text fetched from 345 MEM words (345 read-port cycles); 0 underflows, 0 overflows, max IQ fill 637 B of 640; 42,953 IQ entries on 116 of 144 IQs.
 
-Refills on ResNet-101 / 152: 516 (0 underflows, 0 overflows) / 888 (0 underflows, 0 overflows).
+Refills on ResNet-101 / 152: 463 (0 underflows, 0 overflows) / 785 (0 underflows, 0 overflows).
 
 All three ResNet runs use the same swap model: IW = 1 cycle, and a plane may not swap until 20 cycles after its last multiply (the drain); both assumptions [A], neither fitted to the paper.
 
@@ -251,3 +251,39 @@ One layer is 2,891 cycles: attention 1,822 (63%), the MLP 614 (21%), the two RMS
 Values that move the run by fewer than 15 cycles are left out (all 18 are in the CSV). Every run is bit-exact.
 
 ![llama sensitivity](figures/llama_sensitivity.png)
+
+### Decode with the KV cache (`llama --prefill 32`, `results/llama_decode*.csv`)
+
+The toy prefills the first 32 of its 64 tokens in one pass, then decodes the other 32 one token per pass. All passes run as one scheduled program. The weights and the per-layer K, X and V^T tiles (the KV cache) stay in MEM across passes, and each decode token gets its own activation buffers. A decode pass may not start before the previous pass has written its logits, as when the next token is the argmax of those logits. The tokens are given rather than sampled, because the schedule does not depend on which token comes next. The argmax itself and the host round trip are not modeled. Every decode step is checked bit for bit against the same rows of the golden model, since causal attention makes token t's results the same in prefill and in decode, and every run here is bit-exact with 0 violations.
+
+| layers | softmax | cycles per decode token | range over the steps | tokens/s @ 1 GHz |
+|---:|---|---:|---|---:|
+| 1 | max on the SXM | 2,345 | 2,321 to 2,377 | 426,385 |
+| 2 | max on the SXM | 4,356 | 4,330 to 4,378 | 229,574 |
+| 4 | max on the SXM | 8,369 | 8,347 to 8,393 | 119,493 |
+| 2 | no max | 3,629 | 3,590 to 3,657 | 275,558 |
+
+* A decode token costs 4,356 cycles with 2 layers: about 2,008 per layer plus 340 for the embedding, final RMSNorm and LM head. Prefill of all 64 tokens takes 6,374 cycles, 100 per token, so a decode token costs 44 times as much as a prefill token.
+* The cost per token does not grow over the steps (range in the table): every score vector already spans all 64 key lanes, so a later token does the same work as an earlier one.
+* Without the softmax maximum a decode token takes 3,629 cycles, so the maximum on the SXM costs 727 cycles per token.
+
+Per operator, one decode token, 2 layers, averaged over the steps (layer operators averaged over the layers). *adds* sums to the cycles per token, and *depth* is the operator's deepest pipeline, as in the prefill table.
+
+| operator | adds (cycles) | share of the token, all layers | depth | of which hops | ABC | VXM ops | SXM ops | tiles loaded |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| embed | 60 | 1% | 69 | 65 | 0 | 0 | 0 | 0 |
+| norm1 | 168 | 8% | 182 | 137 | 2 | 12 | 0 | 2 |
+| q,k+rope | 133 | 6% | 150 | 122 | 4 | 16 | 0 | 4 |
+| K tile | 15 | 1% | 58 | 54 | 0 | 0 | 0 | 0 |
+| V^T | 336 | 15% | 175 | 148 | 320 | 960 | 0 | 1 |
+| scores+max | 429 | 20% | 476 | 384 | 1 | 14 | 33 | 1 |
+| softmax | 192 | 9% | 163 | 118 | 2 | 19 | 0 | 2 |
+| A.V + O | 250 | 11% | 132 | 107 | 2 | 6 | 0 | 2 |
+| norm2 | 157 | 7% | 164 | 120 | 2 | 12 | 0 | 2 |
+| gate,up | 153 | 7% | 144 | 119 | 6 | 12 | 0 | 6 |
+| SiLU | 34 | 2% | 42 | 22 | 0 | 27 | 0 | 0 |
+| down | 143 | 7% | 148 | 121 | 3 | 6 | 0 | 3 |
+| final norm | 155 | 4% | 163 | 118 | 2 | 12 | 0 | 2 |
+| LM head | 125 | 3% | 130 | 108 | 2 | 0 | 0 | 2 |
+
+Each operator handles one vector, so it adds about its pipeline depth, and 79% of that depth is stream-register hops. Like prefill, decode is bound by distance on the chip, and with one vector per operator nothing hides that distance. The one operator with real work is the V^T rebuild: 320 ABCs per layer per token, because the new token's V entries sit in one lane of every V^T row, so every row is recomputed from the X tile. The weight tiles are loaded again for every token (the *tiles loaded* column), since 4 planes cannot hold a layer's tiles between tokens.

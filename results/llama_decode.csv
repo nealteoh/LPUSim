@@ -1,0 +1,5 @@
+layers,softmax,prefill_tokens,prefill_logits_cycle,decode_tokens,cycles_per_token,first,last,min,max
+1,sxm,32,2889,32,2345.3,2346,2354,2321,2377
+2,sxm,32,5382,32,4355.9,4347,4368,4330,4378
+4,sxm,32,10355,32,8368.7,8368,8389,8347,8393
+2,none,32,4605,32,3629.0,3604,3622,3590,3657

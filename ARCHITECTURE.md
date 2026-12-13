@@ -134,6 +134,13 @@ the final answer.
   the run (`Simulator::check_text`): underflow (an instruction issues before its bytes arrived,
   patent col. 13) and overflow (more than 640 B in the IQ), and checks that every Ifetch delivers
   the IQ's next bytes in order with the right contents.
+* Space accounting: each piece carries kFetchReserve (11 B) for the next refill's own fetch-way
+  entries (Sync NOP, gap NOPs, Ifetch, Repeat). A later refill credits the whole reserve of every
+  earlier refill as gone, because those entries issued before it and any unused part never entered the
+  IQ. (Until 13 Dec 2026 only the Ifetch and Repeat bytes were credited. That cost nothing with ResNet's
+  few refills per IQ, but decode needs about 170 on one VXM IQ and the phantom bytes passed 640 B.
+  The change leaves every ResNet cycle count unchanged and needs fewer refills, 184 instead of 192
+  on ResNet-50.)
 
 ## 7. Simulator checks (`lpusim.cpp`)
 
@@ -206,3 +213,14 @@ The golden model defines every rounding; the run must match all intermediates an
   definition matches Hugging Face's; the remaining gap is int8 quantization.
 * `llama` prints the timing breakdown per stage: window, cycles added to the end time, instruction
   issues per unit, and the depth of the deepest pipeline split into unit latency and SR hops.
+* **Decode with the KV cache** (`llama --prefill P`). The compiler runs passes. The first prefills
+  tokens [0, P), and each later pass decodes one token. The weights and each layer's K, X and V^T tiles
+  are allocated once and shared by all passes, so the K and X tiles are the KV cache. A pass writes its
+  token's rows into them (K row (h, t), X row t) and rebuilds V^T from X (320 ABCs per layer). Every
+  pipeline handles n_ vectors (P or 1) starting at token t0_, which offsets the RoPE tables, the causal
+  bias rows and the tile rows. A write to a tile marks any plane holding it as stale, so the next ABC
+  loads it again. A decode pass's embedding Gather may not issue before the previous pass's last logit
+  write, as when the next token is the argmax of those logits. The tokens themselves are given, since
+  the schedule does not depend on them. Causal attention makes token t's results the same in decode as
+  in prefill, so each pass is checked against the same rows of the prefill golden model. Not
+  implemented for `--softmax mxm`, whose max tree spans all 64 queries.

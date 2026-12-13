@@ -7,7 +7,10 @@ Writes results/llama_stages.csv (the timing breakdown: cycles, instruction issue
 pipeline depth per stage), llama_activity.csv (baseline run), llama_layers.csv (1, 2, 4, 8 layers),
 llama_softmax_max.csv (the three softmax variants: maximum on the SXM, maximum without the SXM,
 no maximum) and llama_sensitivity.csv (each assumed [A] latency halved and doubled alone, same columns
-as latency_sensitivity.csv). Exits non-zero if any run has a violation or is not bit-exact.
+as latency_sensitivity.csv). Decode with the KV cache (`--prefill 32`: 32 prompt tokens, then 32 decode
+steps, each checked bit for bit): llama_decode.csv (cycles per decode token for 1, 2 and 4 layers and
+without the softmax maximum) and llama_decode_stages.csv (the per-operator breakdown of a decode token,
+2 layers, averaged over the 32 steps). Exits non-zero if any run has a violation or is not bit-exact.
 """
 import argparse
 import csv
@@ -89,6 +92,24 @@ def main():
     rows.sort(key=lambda r: -r[-1])
     write("llama_sensitivity.csv",
           "key,instruction,tag,unit,assumed,baseline_cycles,half_cycles,double_cycles,swing_cycles", rows)
+    # ---- decode with the KV cache
+    PREFILL = 32
+
+    def run_decode(*flags):
+        p = subprocess.run([a.bin, "--latency", a.latency, "--prefill", str(PREFILL), *flags], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True)
+        m = re.search(r"prefill (\d+) tokens: logits at cycle (\d+); decode (\d+) tokens: ([\d.]+) cycles per token "
+                      r"\(first (\d+), last (\d+), min (\d+), max (\d+)\)", p.stdout)
+        if p.returncode != 0 or not m or "BIT-EXACT" not in p.stdout:
+            sys.exit(f"error: llama --prefill {PREFILL} {' '.join(flags)} failed:\n" + "\n".join(p.stdout.splitlines()[-6:]))
+        return m.groups()
+
+    dec = [["2", "sxm", *run_decode("--decode-csv", os.path.join(a.results, "llama_decode_stages.csv"))]]
+    dec += [[str(n), "sxm", *run_decode("--layers", str(n))] for n in (1, 4)]
+    dec += [["2", "none", *run_decode("--softmax", "none")]]
+    dec.sort(key=lambda r: (r[1] != "sxm", int(r[0])))
+    write("llama_decode.csv", "layers,softmax,prefill_tokens,prefill_logits_cycle,decode_tokens,cycles_per_token,"
+          "first,last,min,max", dec)
     print(f"wrote results/llama_*.csv (baseline {base:,} cycles, {len(cyc) + 5} runs, all bit-exact)")
 
 

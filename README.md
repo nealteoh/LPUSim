@@ -107,6 +107,11 @@ runs in 6,374 cycles and matches its integer reference bit for bit (`make llama`
 * **Timing breakdown.** `results/REPORT.md` has cycles, instruction counts and pipeline depth per
   operator. Attention is 63% of a layer, the MLP 21%, the RMSNorms 16%. 79% of pipeline depth is
   stream-register hops: with 64 vectors per operator the run is limited by distance, not by the MXM.
+* **Decode with the KV cache.** `llama --prefill 32` prefills 32 tokens and then decodes the other 32
+  one at a time, as one scheduled program with the KV cache in MEM. Every step is bit-exact. A decode
+  token costs 4,356 cycles with 2 layers (about 2,000 per layer), 44 times a prefill token, because
+  each operator handles one vector and pays its full pipeline depth. Per-operator table and the
+  PyTorch KV-cache comparison: `results/REPORT.md`.
 
 ## Reproduce everything (one command)
 

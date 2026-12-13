@@ -274,9 +274,13 @@ Program build_program(TextAllocator& cc, sched::Scheduler& sch, Simulator& sim, 
         const std::int64_t deadline = P.items[P.next].t;
         std::uint64_t fetched_before = 0;
         for (const Group& g : P.groups) fetched_before += g.len;
-        // fetch-way bytes surely gone before this refill: its Sync NOP, earlier Ifetches and Repeats
-        std::int64_t fw_left = 1;
-        for (int h = 1; h < gi; ++h) fw_left += kInsBytes * (P.groups[static_cast<std::size_t>(h)].n > 1 ? 2 : 1);
+        // fetch-way bytes surely gone before this refill. The first refill: the Sync NOP. Later ones: the
+        // whole kFetchReserve of every earlier refill, since the entries it was reserved for (the Sync NOP,
+        // gap NOPs, the Ifetch and its Repeat) issued before that refill's last chunk landed, and any part
+        // of it they did not use never entered the IQ. Crediting only the Ifetch and Repeat left up to 7
+        // phantom bytes per refill, which on an IQ with many refills (decode) adds up past 640 B.
+        // Simulator::check_text re-checks every chunk for overflow, so an over-credit cannot go unseen.
+        const std::int64_t fw_left = gi > 1 ? static_cast<std::int64_t>(kFetchReserve) * (gi - 1) : 1;
         // the fetch way is busy until the previous refill's last chunk has landed
         const std::int64_t prev_free = gi > 1 ? P.groups.back().end + 1 : -1;
         const std::uint32_t head = P.mem ? static_cast<std::uint32_t>(opt.mem_headroom) : 0u;

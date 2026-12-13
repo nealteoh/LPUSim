@@ -77,7 +77,10 @@ def decode(model: LlamaForCausalLM, tokens, prompt_len: int = 1):
     ids = torch.as_tensor(np.asarray(tokens), dtype=torch.long)[None]
     T = ids.shape[1]
     prompt_len = max(1, min(prompt_len, T))
-    cache = DynamicCache(config=model.config)
+    try:
+        cache = DynamicCache(config=model.config)
+    except TypeError:   # transformers < 5 takes no config
+        cache = DynamicCache()
     # transformers >= 5.x names the argument `cache`; older releases call it `past_key_values`
     key = "cache" if "cache" in inspect.signature(model.forward).parameters else "past_key_values"
     out = model(input_ids=ids[:, :prompt_len], use_cache=True, **{key: cache})

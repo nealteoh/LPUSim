@@ -65,7 +65,12 @@ ref-check: build
 llm: build
 	"$(PY)" -I scripts/llm_kv.py --bin "$(B)/roofline"
 
+# SmolLM-135M memory map and the largest context that fits (runs the toy Llama once with LPU_MEMMAP=1).
+# Writes results/smollm_memmap.md and results/smollm_memmap.csv
+memmap: build
+	"$(PY)" -I scripts/smollm_memmap.py --bin "$(B)/llama"
+
 clean:
 	rm -rf "$(B)"
 
-.PHONY: reproduce build test resnet sensitivity llm llama ref ref-check clean
+.PHONY: reproduce build test resnet sensitivity llm llama ref ref-check memmap clean

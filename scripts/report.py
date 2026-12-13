@@ -54,6 +54,11 @@ def paper_projection(results, base_cycles):
     return out
 
 
+# The commit that froze the validation baseline (13 Dec 2026). A fixed fact, not computed from HEAD,
+# so regenerating the report later does not move the stamp.
+FROZEN_AT = "9df5f91"
+
+
 def stage_blocks(results, nets, proj):
     """Per-stage bottleneck block cost: ours (steady pitch in ResNet-50) against the cost the paper's
     ResNet-101/152 numbers imply, plus the MXM floor of our lowering and its MAC-slot efficiency."""
@@ -79,15 +84,7 @@ def stage_blocks(results, nets, proj):
 
 def validation_section(R, planning, nets, proj, w):
     """The frozen validation summary: every comparison with the paper, its gap and our best explanation."""
-    import subprocess
-    try:
-        rev = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True,
-                             text=True, check=True).stdout.strip()
-        dirty = subprocess.run(["git", "-C", ROOT, "status", "--porcelain", "--untracked-files=no"],
-                               capture_output=True, text=True, check=True).stdout.strip()
-        rev = rev + (" plus uncommitted changes" if dirty else "")
-    except (OSError, subprocess.CalledProcessError):
-        rev = "unknown"
+    rev = FROZEN_AT
     n50 = nets[50]
     gap50 = 100.0 * (n50["ips_1GHz"] / n50["paper_ips"] - 1)
     gap50_09 = 100.0 * (n50["ips_0.9GHz"] / n50["paper_ips"] - 1)
@@ -193,6 +190,90 @@ def validation_section(R, planning, nets, proj, w):
       "is the more trustworthy comparison, and it matters more for deeper networks. The next check is the "
       "paper's text, for what its 49 us includes.")
     w("")
+
+
+def decode_section(R, w):
+    """Toy Llama decode with the KV cache (scripts/llama_runs.py, llama --prefill 32)."""
+    dec = read_csv(os.path.join(R, "llama_decode.csv"))
+    st = read_csv(os.path.join(R, "llama_decode_stages.csv"))
+    prefill = read_csv(os.path.join(R, "llama_layers.csv"))
+    sx = {int(r["layers"]): r for r in dec if r["softmax"] == "sxm"}
+    nomax = next(r for r in dec if r["softmax"] == "none")
+    two = sx[2]
+    cpt = float(two["cycles_per_token"])
+    lay = sorted(sx)
+    per_layer = (float(sx[lay[-1]]["cycles_per_token"]) - float(sx[lay[0]]["cycles_per_token"])) / (lay[-1] - lay[0])
+    fixed = cpt - 2 * per_layer
+    pre64 = next(int(r["cycles"]) for r in prefill if r["layers"] == "2")
+    w("### Decode with the KV cache (`llama --prefill 32`, `results/llama_decode*.csv`)")
+    w("")
+    w(f"The toy prefills the first {two['prefill_tokens']} of its 64 tokens in one pass, then decodes the other "
+      f"{two['decode_tokens']} one token per pass. All passes run as one scheduled program. The weights and the "
+      "per-layer K, X and V^T tiles (the KV cache) stay in MEM across passes, and each decode token gets its own "
+      "activation buffers. A decode pass may not start before the previous pass has written its logits, as when "
+      "the next token is the argmax of those logits. The tokens are given rather than sampled, because the "
+      "schedule does not depend on which token comes next. The argmax itself and the host round trip are not "
+      "modeled. Every decode step is checked bit for bit against the same rows of the golden model, since "
+      "causal attention makes token t's results the same in prefill and in decode, and every run here is "
+      "bit-exact with 0 violations.")
+    w("")
+    w("| layers | softmax | cycles per decode token | range over the steps | tokens/s @ 1 GHz |")
+    w("|---:|---|---:|---|---:|")
+    for r in dec:
+        c = float(r["cycles_per_token"])
+        w(f"| {r['layers']} | {'max on the SXM' if r['softmax'] == 'sxm' else 'no max'} | {c:,.0f} | "
+          f"{int(r['min']):,} to {int(r['max']):,} | {1e9 / c:,.0f} |")
+    w("")
+    w(f"* A decode token costs {cpt:,.0f} cycles with 2 layers: about {per_layer:,.0f} per layer plus "
+      f"{fixed:,.0f} for the embedding, final RMSNorm and LM head. Prefill of all 64 tokens takes {pre64:,} cycles, "
+      f"{pre64 / 64:,.0f} per token, so a decode token costs {cpt / (pre64 / 64):.0f} times as much as a prefill token.")
+    w(f"* The cost per token does not grow over the steps (range in the table): every score vector already "
+      "spans all 64 key lanes, so a later token does the same work as an earlier one.")
+    w(f"* Without the softmax maximum a decode token takes {float(nomax['cycles_per_token']):,.0f} cycles, so "
+      f"the maximum on the SXM costs {cpt - float(nomax['cycles_per_token']):,.0f} cycles per token.")
+    w("")
+    w("Per operator, one decode token, 2 layers, averaged over the steps (layer operators averaged over the "
+      "layers). *adds* sums to the cycles per token, and *depth* is the operator's deepest pipeline, as in the "
+      "prefill table.")
+    w("")
+    w("| operator | adds (cycles) | share of the token, all layers | depth | of which hops | ABC | VXM ops | SXM ops | tiles loaded |")
+    w("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    agg = {}
+    for r in st:
+        name = r["stage"].split(".", 1)[1] if r["stage"][:2] in ("0.", "1.") else r["stage"]
+        a = agg.setdefault(name, dict(n=0, adds=0.0, depth=0.0, wire=0.0, abc=0.0, vxm=0.0, sxm=0.0, lw=0.0))
+        a["n"] += 1
+        for k, c in (("adds", "adds"), ("depth", "depth"), ("wire", "depth_wire"), ("abc", "abc"), ("vxm", "vxm"),
+                     ("sxm", "sxm"), ("lw", "lw")):
+            a[k] += float(r[c])
+    total = sum(float(r["adds"]) for r in st)
+    for name, a in agg.items():
+        n = a["n"]
+        w(f"| {name} | {a['adds'] / n:,.0f} | {100 * a['adds'] / total:.0f}% | {a['depth'] / n:,.0f} | "
+          f"{a['wire'] / n:,.0f} | {a['abc'] / n:,.0f} | {a['vxm'] / n:,.0f} | {a['sxm'] / n:,.0f} | {a['lw'] / n:,.0f} |")
+    hops = sum(float(r["depth_wire"]) for r in st) / sum(float(r["depth"]) for r in st)
+    vt = agg.get("V^T")
+    w("")
+    w(f"Each operator handles one vector, so it adds about its pipeline depth, and {100 * hops:.0f}% of that depth "
+      "is stream-register hops. Like prefill, decode is bound by distance on the chip, and with one vector per "
+      "operator nothing hides that distance. The one "
+      f"operator with real work is the V^T rebuild: {vt['abc'] / vt['n']:,.0f} ABCs per layer per token, because "
+      "the new token's V entries sit in one lane of every V^T row, so every row is recomputed from the X tile. "
+      "The weight tiles are loaded again for every token (the *tiles loaded* column), since 4 planes cannot "
+      "hold a layer's tiles between tokens.")
+    w("")
+    ref = os.path.join(R, "llama_ref_check_decode.csv")
+    if os.path.exists(ref):
+        rows = read_csv(ref)
+        w("Against PyTorch (`scripts/llama_ref_check.py --prefill 32`, `results/llama_ref_check_decode.csv`; needs "
+          "torch, so `make` does not run it): the Hugging Face model's weights run through the simulator in decode "
+          "mode, and the logits of the decoded tokens are compared with PyTorch decoding the same tokens through "
+          "its own KV cache. " + " ".join(
+              f"With init std {r['init_std']}: cosine {float(r['sim_cosine']):.4f}, top-1 {float(r['sim_top1']):.3f}"
+              f" ({'bit-exact' if r['bit_exact'] == '1' else 'NOT bit-exact'} against the integer model)." for r in rows) +
+          " These match the prefill comparison above, so decode adds no error of its own. PyTorch's decode and "
+          f"prefill agree to cosine {float(rows[0]['torch_decode_vs_prefill_cosine']):.6f}.")
+        w("")
 
 
 def n101_blocks(proj):
@@ -647,6 +728,7 @@ def main():
     w("")
     w("![llama sensitivity](figures/llama_sensitivity.png)")
     w("")
+    decode_section(R, w)
     out = os.path.join(R, "REPORT.md")
     with open(out, "w") as f:
         f.write("\n".join(L))

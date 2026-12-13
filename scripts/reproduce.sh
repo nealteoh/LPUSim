@@ -88,6 +88,9 @@ fi
 step "LLM KV cache and weight-swap cost (planning/llm-plan-kv-and-swap.md)"
 "$PYTHON" -I "$ROOT/scripts/llm_kv.py" --bin "$B/roofline" --results "$RES" --latency "$LAT" --jobs "$JOBS"
 
+step "SmolLM-135M memory map (largest context that fits)"
+"$PYTHON" -I "$ROOT/scripts/smollm_memmap.py" --bin "$B/llama" --results "$RES" > /dev/null
+
 step "figures and report"
 "$PYTHON" -I "$ROOT/scripts/plots.py"
 "$PYTHON" -I "$ROOT/scripts/report.py"

@@ -269,7 +269,7 @@ def main():
     with open(os.path.join(a.results, "smollm_memmap.md"), "w") as f:
         f.write("\n".join(out))
     with open(os.path.join(a.results, "smollm_memmap.csv"), "w", newline="") as f:
-        wr = csv.DictWriter(f, fieldnames=["section", "item", "real_bytes", "bytes"])
+        wr = csv.DictWriter(f, fieldnames=["section", "item", "real_bytes", "bytes"], lineterminator="\n")
         wr.writeheader()
         wr.writerows(rows)
     print("\n".join(out))
