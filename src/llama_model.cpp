@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <random>
 #include <stdexcept>
 
@@ -184,7 +185,7 @@ std::vector<float> float_run(const Net& N, const std::vector<int>& tok) {
         const auto d = mm(g, kHidden, L.down, L.sdown, kD);
         for (std::size_t i = 0; i < x.size(); ++i) x[i] += d[i];
     }
-    return mm(norm(x), kD, N.head, N.s_head, kVocab);
+    return mm(norm(x), kD, N.head, N.s_head, N.vocab);
 }
 
 }  // namespace
@@ -212,6 +213,61 @@ Net build(int layers, unsigned seed) {
     for (float& x : e) x *= std::sqrt(static_cast<float>(kD));
     N.embed = quant(e, &N.s_embed);
     N.head = quant(normals(rng, kVocab, kD), &N.s_head);
+    N.cos8.resize(U(kT * kD));
+    N.sin8.resize(U(kT * kD));
+    for (int t = 0; t < kT; ++t)
+        for (int i = 0; i < kD; ++i) {
+            const double th = t * std::pow(10000.0, -(i % (kHeadDim / 2)) / double(kHeadDim / 2));
+            at(N.cos8, t, i, kD) = static_cast<std::int8_t>(std::lround(127 * std::cos(th)));
+            at(N.sin8, t, i, kD) = static_cast<std::int8_t>(std::lround(127 * std::sin(th)));
+        }
+    return N;
+}
+
+// File layout (little endian): "LPUREF1\n", int32 vocab, layers, tokens; int32 token ids; then
+// float32 matrices, row-major [out][in]: embed [vocab][320]; per layer q, k, v, o [320][320],
+// gate, up [960][320], down [320][960].
+Net load_ref(const std::string& path, std::vector<int>* tokens) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("cannot open " + path);
+    char magic[8];
+    std::int32_t hdr[3];
+    auto need = [&](void* p, std::size_t size, std::size_t n) {
+        if (std::fread(p, size, n, f) != n) { std::fclose(f); throw std::runtime_error(path + ": file too short"); }
+    };
+    need(magic, 1, 8);
+    need(hdr, 4, 3);
+    if (std::string(magic, 8) != "LPUREF1\n" || hdr[0] <= 0 || hdr[0] % kD != 0 || hdr[1] <= 0 || hdr[2] != kT) {
+        std::fclose(f);
+        throw std::runtime_error(path + ": not a reference file for this toy (needs vocab % 320 == 0 and 64 tokens)");
+    }
+    Net N;
+    N.vocab = hdr[0];
+    std::vector<std::int32_t> ids(U(kT));
+    need(ids.data(), 4, ids.size());
+    tokens->assign(ids.begin(), ids.end());
+    auto mat = [&](int rows, int cols, float* scale) {
+        std::vector<float> w(U(rows * cols));
+        need(w.data(), 4, w.size());
+        return quant(w, scale);
+    };
+    N.embed = mat(N.vocab, kD, &N.s_embed);
+    N.head = N.embed;   // tied
+    N.s_head = N.s_embed;
+    for (int l = 0; l < hdr[1]; ++l) {
+        LayerW L;
+        L.wq = mat(kD, kD, &L.sq);
+        L.wk = mat(kD, kD, &L.sk);
+        L.wrq = rot_rows(L.wq);
+        L.wrk = rot_rows(L.wk);
+        L.wv = mat(kD, kD, &L.sv);
+        L.wo = mat(kD, kD, &L.so);
+        L.gate = mat(kHidden, kD, &L.sgate);
+        L.up = mat(kHidden, kD, &L.sup);
+        L.down = mat(kD, kHidden, &L.sdown);
+        N.layers.push_back(L);
+    }
+    std::fclose(f);
     N.cos8.resize(U(kT * kD));
     N.sin8.resize(U(kT * kD));
     for (int t = 0; t < kT; ++t)
@@ -345,19 +401,21 @@ Golden golden(Net& N, const std::vector<int>& tok, bool calib) {
     }
     float sn;
     G.nf = rmsnorm(x, &N.c_norm_f, calib, &sn);
-    const auto al = matmul(G.nf, kT, kD, N.head, kVocab);
+    const int V = N.vocab;
+    const auto al = matmul(G.nf, kT, kD, N.head, V);
     for (I64 v : al) G.logits.push_back(static_cast<std::int32_t>(v));
     const auto fl = float_run(N, tok);
+    G.fp_logits = fl;
     for (int t = 0; t < kT; ++t) {
         double ab = 0, aa = 0, bb = 0;
         int ma = 0, mb = 0;
-        for (int i = 0; i < kVocab; ++i) {
-            const double a = fl[U(t * kVocab + i)], b = G.logits[U(t * kVocab + i)];
+        for (int i = 0; i < V; ++i) {
+            const double a = fl[U(t * V + i)], b = G.logits[U(t * V + i)];
             ab += a * b;
             aa += a * a;
             bb += b * b;
-            if (fl[U(t * kVocab + i)] > fl[U(t * kVocab + ma)]) ma = i;
-            if (G.logits[U(t * kVocab + i)] > G.logits[U(t * kVocab + mb)]) mb = i;
+            if (fl[U(t * V + i)] > fl[U(t * V + ma)]) ma = i;
+            if (G.logits[U(t * V + i)] > G.logits[U(t * V + mb)]) mb = i;
         }
         G.fp_cosine += ab / std::sqrt(aa * bb) / kT;
         G.fp_top1 += (ma == mb) / double(kT);

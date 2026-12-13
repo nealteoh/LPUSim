@@ -100,6 +100,10 @@ runs in 6,374 cycles and matches its integer reference bit for bit (`make llama`
   1/4 grid): 6,453 cycles and 128 more ABCs per layer, but no assumed SXM timing.
 * **PyTorch reference.** `make ref` runs Hugging Face's LlamaForCausalLM with the toy config and
   writes per-token logits and the KV cache to `results/llama_ref.npz` (needs torch, transformers).
+  `make ref-check` loads that model's weights into the simulator and compares logits on the same
+  prompt: the run is bit-exact against the integer model, the C++ float model matches PyTorch
+  exactly on the same weights (cosine 1.000000), and the int8 simulator's logits have cosine
+  0.996 with float PyTorch (0.990 with peaked attention). Table: `results/REPORT.md`.
 * **Timing breakdown.** `results/REPORT.md` has cycles, instruction counts and pipeline depth per
   operator. Attention is 63% of a layer, the MLP 21%, the RMSNorms 16%. 79% of pipeline depth is
   stream-register hops: with 64 vectors per operator the run is limited by distance, not by the MXM.

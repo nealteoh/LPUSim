@@ -3,7 +3,10 @@
 // issues per unit, and the depth of its longest instruction chain split into unit latency and wire
 // hops (StageStat in llama.h).
 //   llama [--layers N] [--seed S] [--tokens S] [--latency csv] [--lat name=d_func] [--sxm-hops n] [--csv stages.csv] [--activity act.csv]
-//         [--softmax sxm|mxm|none]
+//         [--softmax sxm|mxm|none] [--ref weights.bin] [--logits-out logits.bin]
+// --ref runs the weights and prompt exported from the PyTorch reference (scripts/llama_ref_check.py)
+// instead of the built-in random network; --logits-out writes the simulator's int32 logits and the
+// fp32 run's logits ([64][vocab] each) for that script to compare.
 // --tokens runs a different prompt seed than the one used for calibration.
 // --softmax picks how the softmax gets its per-head maximum: sxm (default) = SXM lane shifts + Select,
 // exact; mxm = no SXM, a second score pass on a Q tile and a max on a 1/4 grid; none = no maximum,
@@ -25,7 +28,7 @@ int main(int argc, char** argv) {
     int layers = 2, seed = 1, tok = -1;
     bool brk = false;   // --break: flip one bit of every word in one weight slice; must end in MISMATCH
     Softmax smax = Softmax::Sxm;
-    std::string csv = "../planning/instruction-timing-table.csv", out, act_csv;
+    std::string csv = "../planning/instruction-timing-table.csv", out, act_csv, ref, logits_out;
     int hops = -1;
     std::vector<std::pair<std::string, int>> over;
     for (int i = 1; i < argc; ++i) {
@@ -45,6 +48,8 @@ int main(int argc, char** argv) {
         else if (val("--activity")) act_csv = argv[++i];
         else if (val("--sxm-hops")) hops = std::atoi(argv[++i]);
         else if (val("--csv")) out = argv[++i];
+        else if (val("--ref")) ref = argv[++i];
+        else if (val("--logits-out")) logits_out = argv[++i];
         else if (val("--lat")) {
             const std::string v = argv[++i];
             const auto eq = v.find('=');
@@ -53,11 +58,13 @@ int main(int argc, char** argv) {
         } else { std::fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     try {
-        Net net = build(layers, static_cast<unsigned>(seed));
+        std::vector<int> tokens;
+        Net net = ref.empty() ? build(layers, static_cast<unsigned>(seed)) : load_ref(ref, &tokens);
+        layers = static_cast<int>(net.layers.size());
         net.softmax = smax;
-        std::vector<int> tokens = random_tokens(static_cast<unsigned>(seed) + 50);
+        if (ref.empty()) tokens = random_tokens(static_cast<unsigned>(seed) + 50);
         Golden gold = golden(net, tokens, true);
-        if (tok >= 0) {
+        if (tok >= 0 && ref.empty()) {
             tokens = random_tokens(static_cast<unsigned>(tok));
             gold = golden(net, tokens, false);
         }
@@ -112,7 +119,13 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(cc.runtime_words), static_cast<unsigned long long>(cc.text_words), ist.ifetches, ist.late);
         std::printf("intermediates: %d checked, wrong: %s\n", checked, bad.empty() ? "none" : bad.c_str());
         const bool ok = bad.empty() && wrong == 0 && sim.violations == 0 && sim.underflows == 0 && sim.overflows == 0;
-        std::printf("logits: %zu of %d differ -> %s\n", wrong, kT * kVocab, ok ? "BIT-EXACT" : "MISMATCH");
+        std::printf("logits: %zu of %d differ -> %s\n", wrong, kT * net.vocab, ok ? "BIT-EXACT" : "MISMATCH");
+        if (!logits_out.empty()) {   // int32 logits as the simulator left them in MEM, then the fp32 run's
+            std::ofstream f(logits_out, std::ios::binary);
+            const std::vector<std::int32_t> sim_logits = cc.read_logits(sim);
+            f.write(reinterpret_cast<const char*>(sim_logits.data()), static_cast<std::streamsize>(sim_logits.size() * 4));
+            f.write(reinterpret_cast<const char*>(gold.fp_logits.data()), static_cast<std::streamsize>(gold.fp_logits.size() * 4));
+        }
         if (!out.empty()) {
             std::ofstream f(out);
             f << "stage,first,last,span,adds,abc,vxm,sxm,mem_read,mem_write,lw,vectors,depth,depth_mem,depth_vxm,depth_mxm,depth_sxm,depth_wire\n";

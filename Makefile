@@ -57,6 +57,9 @@ llama: build
 # PyTorch reference: results/llama_ref.npz
 ref:
 	"$(PY)" -I scripts/llama_dump.py $(ARGS)
+# Simulator vs the PyTorch reference on the same weights and prompt: results/llama_ref_check.csv
+ref-check: build
+	"$(PY)" scripts/llama_ref_check.py --bin "$(B)/llama" $(ARGS)
 # LLM plan (a)/(c): KV-cache decode and the weight-swap cost on the attention path (about 5 s).
 # Writes results/llm_kv.md and results/llm_kv_runs.csv; see planning/llm-plan-kv-and-swap.md
 llm: build
@@ -65,4 +68,4 @@ llm: build
 clean:
 	rm -rf "$(B)"
 
-.PHONY: reproduce build test resnet sensitivity llm llama clean
+.PHONY: reproduce build test resnet sensitivity llm llama ref ref-check clean

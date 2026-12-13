@@ -198,5 +198,11 @@ The golden model defines every rounding; the run must match all intermediates an
   [2, 7]. Cost: about 470 cycles and 128 ABCs per layer (2 layers: 6,453 cycles; 5,507 with no max).
 * `--softmax none` is the earlier softmax (scores clipped at 8, no maximum), the baseline both
   variants are measured against.
+* `llama --ref file` runs weights and a prompt exported from the PyTorch reference
+  (`scripts/llama_ref.py`, Hugging Face LlamaForCausalLM, vocab 3,200, tied embeddings) instead of
+  the built-in random network (vocab 640, separate head). `scripts/llama_ref_check.py`
+  (`make ref-check`) exports them, runs the simulator and compares logits with PyTorch. With the
+  same int8 weights the C++ float model and PyTorch agree to cosine 1.000000, so the model
+  definition matches Hugging Face's; the remaining gap is int8 quantization.
 * `llama` prints the timing breakdown per stage: window, cycles added to the end time, instruction
   issues per unit, and the depth of the deepest pipeline split into unit latency and SR hops.

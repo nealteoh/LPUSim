@@ -58,6 +58,7 @@ struct Net {
     Mat head;                           // [vocab][320]
     float s_embed = 1, s_head = 1;
     float c_norm_f = 1, c_exp = 1;
+    int vocab = kVocab;                 // rows of embed and head; a multiple of 320
     Softmax softmax = Softmax::Sxm;     // how the softmax gets its per-head maximum (see above)
     Mat cos8, sin8;                     // [kT][320]
 };
@@ -72,11 +73,17 @@ struct Golden {
     std::vector<LayerTrace> layers;
     Mat x0, nf;
     std::vector<std::int32_t> logits;   // [kT][vocab]
+    std::vector<float> fp_logits;       // [kT][vocab]: the float32 run of the same (int8) weights
     double fp_cosine = 0, fp_top1 = 0;  // against a float32 run of the same network
 };
 
 Net build(int layers, unsigned seed);
 std::vector<int> random_tokens(unsigned seed);
+// Weights and a prompt exported from the PyTorch reference (scripts/llama_ref_check.py writes the
+// file): float32 weights of a Hugging Face LlamaForCausalLM with the toy shapes, quantized here to
+// int8 per matrix like build() does. The LM head is tied to the embedding table. *tokens = the
+// kT prompt tokens in the file.
+Net load_ref(const std::string& path, std::vector<int>* tokens);
 // calibrate = true first picks every scale constant from this input.
 Golden golden(Net& net, const std::vector<int>& tokens, bool calibrate);
 

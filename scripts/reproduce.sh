@@ -78,6 +78,13 @@ step "latency sweep (each [A] latency halved and doubled, ResNet-50)"
 step "toy Llama runs"
 "$PYTHON" -I "$ROOT/scripts/llama_runs.py" --bin "$B/llama" --results "$RES" --latency "$LAT" --jobs "$JOBS"
 
+step "toy Llama vs the PyTorch reference (same weights and prompt)"
+if "$PYTHON" -c "import torch, transformers" 2>/dev/null; then
+    "$PYTHON" "$ROOT/scripts/llama_ref_check.py" --bin "$B/llama" --results "$RES" --latency "$LAT"
+else
+    echo "skipped: '$PYTHON' has no torch / transformers (pip install -r requirements.txt); REPORT.md will say so"
+fi
+
 step "LLM KV cache and weight-swap cost (planning/llm-plan-kv-and-swap.md)"
 "$PYTHON" -I "$ROOT/scripts/llm_kv.py" --bin "$B/roofline" --results "$RES" --latency "$LAT" --jobs "$JOBS"
 

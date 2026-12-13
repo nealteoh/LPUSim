@@ -61,6 +61,7 @@ public:
     // or x0 / nf; empty string = all match.
     std::string compare(const Golden& gold, sim::Simulator& s, int* checked) const;
     std::size_t wrong_logits(const Golden& gold, sim::Simulator& s) const;
+    std::vector<std::int32_t> read_logits(sim::Simulator& s) const;   // [kT][vocab], from MEM after the run
 
     std::vector<StageStat> stages;
     std::uint64_t weight_words = 0, aux_words = 0, runtime_words = 0, text_words = 0;
