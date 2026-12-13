@@ -2,6 +2,8 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -46,6 +48,14 @@ LlamaCompiler::LlamaCompiler(const Net& net, Simulator& loader, Scheduler& sch, 
 // ---------------------------------------------------------------------------------------------
 // Memory
 // ---------------------------------------------------------------------------------------------
+// LPU_MEMMAP=1 logs every MEM allocation to stderr: "memmap,<stage>,<kind>,<side>,<words>" (words summed over
+// replicas and slices), so a run's footprint can be split by tensor (scripts/smollm_memmap.py).
+static void memmap_log(const std::string& stage, const char* kind, bool west, std::uint64_t words) {
+    static const bool on = std::getenv("LPU_MEMMAP") != nullptr;
+    if (on) std::fprintf(stderr, "memmap,%s,%s,%s,%llu\n", stage.empty() ? "setup" : stage.c_str(), kind,
+                         west ? "W" : "E", static_cast<unsigned long long>(words));
+}
+
 Buf LlamaCompiler::alloc(Kind k, bool west, int copies, int n, const std::vector<const Buf*>& avoid) {
     const int lo = k == Dyn ? kDynLo : kRtLo, hi = k == Dyn ? kDynHi : kRtLo + 15;
     std::vector<int> cand;
@@ -65,6 +75,7 @@ Buf LlamaCompiler::alloc(Kind k, bool west, int copies, int n, const std::vector
     if (b.base + n > (b.bank + 1) * kBankWords) throw std::runtime_error("llama: MEM bank full");
     for (int g : b.slices) next_[U(g)][U(b.bank)] = b.base + n;
     (k == Dyn ? runtime_words : aux_words) += static_cast<std::uint64_t>(n) * b.slices.size();
+    memmap_log(stage_, k == Dyn ? "activation" : "constant", west, static_cast<std::uint64_t>(n) * b.slices.size());
     return b;
 }
 
@@ -80,6 +91,7 @@ Tile LlamaCompiler::alloc_tile(bool runtime, bool west, int words) {
     if (t.base + words > (t.bank + 1) * kBankWords) throw std::runtime_error("llama: MEM bank full (tile)");
     for (int g : t.slices) next_[U(g)][U(t.bank)] = t.base + words;
     (runtime ? runtime_words : weight_words) += static_cast<std::uint64_t>(16 * words);
+    memmap_log(stage_, runtime ? "runtime_tile" : "weight_tile", west, static_cast<std::uint64_t>(16 * words));
     return t;
 }
 
@@ -775,7 +787,7 @@ void LlamaCompiler::compile(const std::vector<int>& tokens) {
     const Buf nf = rmsnorm("final norm", x, net_.c_norm_f, 2, nullptr);
     out_["nf"] = nf;
     stage_ = "LM head";
-    for (int j = 0; j < kVocab / kD; ++j) {
+    for (int j = 0; j < net_.vocab / kD; ++j) {
         const Tile t = load_tile(net_.head, j * kD, kD, 0, kD, kD, j % 2 == 0);
         const Buf lg = alloc(Dyn, true, 4, kT, {&nf});
         Pipe P = pipe("head" + std::to_string(j), kT);
@@ -857,15 +869,28 @@ std::string LlamaCompiler::compare(const Golden& G, Simulator& s, int* checked) 
     return bad;
 }
 
-std::size_t LlamaCompiler::wrong_logits(const Golden& G, Simulator& s) const {
-    std::size_t wrong = 0;
+std::vector<std::int32_t> LlamaCompiler::read_logits(Simulator& s) const {
+    std::vector<std::int32_t> out(U(kT * net_.vocab));
     for (int t = 0; t < kT; ++t)
-        for (int v = 0; v < kVocab; ++v) {
+        for (int v = 0; v < net_.vocab; ++v) {
             const Buf& b = logits_[U(v / kD)];
             std::uint32_t u = 0;
             for (int k = 0; k < 4; ++k)
                 u |= static_cast<std::uint32_t>(s.mem(b.slices[U(k)])[U(b.base + t)][U(v % kD)]) << (8 * k);
-            wrong += static_cast<std::int32_t>(u) != G.logits[U(t * kVocab + v)];
+            out[U(t * net_.vocab + v)] = static_cast<std::int32_t>(u);
+        }
+    return out;
+}
+
+std::size_t LlamaCompiler::wrong_logits(const Golden& G, Simulator& s) const {
+    std::size_t wrong = 0;
+    for (int t = 0; t < kT; ++t)
+        for (int v = 0; v < net_.vocab; ++v) {
+            const Buf& b = logits_[U(v / kD)];
+            std::uint32_t u = 0;
+            for (int k = 0; k < 4; ++k)
+                u |= static_cast<std::uint32_t>(s.mem(b.slices[U(k)])[U(b.base + t)][U(v % kD)]) << (8 * k);
+            wrong += static_cast<std::int32_t>(u) != G.logits[U(t * net_.vocab + v)];
         }
     return wrong;
 }

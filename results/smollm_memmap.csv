@@ -1,0 +1,19 @@
+section,item,real_bytes,bytes
+weights,QKV projection,16588800,43008000
+weights,O projection,9953280,18432000
+weights,gate + up,53084160,61440000
+weights,down,26542080,30720000
+weights,LM head = embedding (tied),28311552,31539200
+weights,RMSNorm gains,35136,0
+map_2048,weights,,185139200
+map_2048,KV cache: K tiles,,21504000
+map_2048,KV cache: V^T tiles,,21504000
+map_2048,V staging tile (one per layer),,3072000
+map_2048,activation buffers (prefill chunk),,3379200
+map_2048,RoPE cos/sin tables,,2621440
+map_2048,"masks, ones tile, embedding map",,225280
+map_2048,program text,,1000000
+largest_context,"as planned (padded tiles, RoPE weight copies, buffers reused, prefill in chunks of 64)",,1600
+largest_context,"as planned, but buffers never reused (today's bump allocator)",,0
+largest_context,RoPE copies dropped (rotate_half on the SXM),,2560
+largest_context,"no weight padding at all (lower bound, not a real lowering)",,4160

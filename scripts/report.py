@@ -54,6 +54,151 @@ def paper_projection(results, base_cycles):
     return out
 
 
+def stage_blocks(results, nets, proj):
+    """Per-stage bottleneck block cost: ours (steady pitch in ResNet-50) against the cost the paper's
+    ResNet-101/152 numbers imply, plus the MXM floor of our lowering and its MAC-slot efficiency."""
+    rows = {r["name"]: r for r in read_csv(os.path.join(results, "resnet50_layers.csv"))}
+    t = {d: 1e9 / nets[d]["paper_ips"] for d in (50, 101, 152)}   # paper cycles at 1 GHz
+    extra = {d: proj[d]["extra"] for d in (101, 152)}              # {stage: blocks} added vs ResNet-50
+    # ResNet-101 adds stage-3 blocks only; ResNet-152 adds stage-2 and stage-3 blocks.
+    (s3, n101), = extra[101].items()
+    paper = {s3: (t[101] - t[50]) / n101}
+    rest = t[152] - t[50] - sum(n * paper[s] for s, n in extra[152].items() if s in paper)
+    (s2, n2), = [(s, n) for s, n in extra[152].items() if s not in paper]
+    paper[s2] = rest / n2
+    macs_per_vec, planes = 320 * 320, 4
+    out = []
+    for s in range(4):
+        blk = [rows[f"l{s + 1}.1.c{i}"] for i in (1, 2, 3)]
+        vec = sum(int(r["abc_vectors"]) for r in blk)
+        macs = sum(int(r["macs"]) for r in blk)
+        out.append(dict(stage=s, ours=proj["pitch"][s], paper=paper.get(s), floor=vec / planes,
+                        ideal=macs / (planes * macs_per_vec), eff=macs / (vec * macs_per_vec)))
+    return out, t
+
+
+def validation_section(R, planning, nets, proj, w):
+    """The frozen validation summary: every comparison with the paper, its gap and our best explanation."""
+    import subprocess
+    try:
+        rev = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True,
+                             text=True, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "-C", ROOT, "status", "--porcelain", "--untracked-files=no"],
+                               capture_output=True, text=True, check=True).stdout.strip()
+        rev = rev + (" plus uncommitted changes" if dirty else "")
+    except (OSError, subprocess.CalledProcessError):
+        rev = "unknown"
+    n50 = nets[50]
+    gap50 = 100.0 * (n50["ips_1GHz"] / n50["paper_ips"] - 1)
+    gap50_09 = 100.0 * (n50["ips_0.9GHz"] / n50["paper_ips"] - 1)
+    pgap = {d: 100.0 * (1e9 / proj[d]["cycles"] / nets[d]["paper_ips"] - 1) for d in (101, 152)}
+    fgap = {d: 100.0 * (nets[d]["ips_1GHz"] / nets[d]["paper_ips"] - 1) for d in (101, 152)}
+
+    wide = load_roofline(os.path.join(R, "roofline_wide_weights.csv"))
+    near = load_roofline(os.path.join(R, "roofline.csv"))
+    pn = pair_with_paper(list(wide.values())[0], load_paper(os.path.join(planning, "paper_fig9.csv")))
+    lo = [p[4] for p in pn if p[0] < 64]
+    hi = [p[4] for p in pn if p[0] >= 64]
+    mid = next(n for n in near if "mid" in n)
+    ph = pair_with_paper(near[mid], load_paper(os.path.join(planning, "paper_fig9_hand.csv")))
+    hand_max = max(abs(p[4]) for p in ph)
+    sens_rows = read_csv(os.path.join(R, "latency_sensitivity.csv"))
+    sbase = int(sens_rows[0]["baseline_cycles"])
+    worst = max(abs(int(c) - sbase) for r in sens_rows if r["unit"] != "hops"
+                for c in (r["half_cycles"], r["double_cycles"]) if c)
+
+    blocks, t = stage_blocks(R, nets, proj)
+    known = [b for b in blocks if b["paper"] is not None]
+    count = {0: 3, 1: 4, 2: 6, 3: 3}   # ResNet-50 blocks per stage
+    ours_known = sum(count[b["stage"]] * b["ours"] for b in known)
+    paper_known = sum(count[b["stage"]] * b["paper"] for b in known)
+    ours_rest = n50["cycles"] - ours_known
+    paper_rest = t[50] - paper_known
+    stg = " and ".join(f"stage {b['stage'] + 1}" for b in known)
+    b2 = next(b for b in known if b["stage"] == 1)
+    b3 = next(b for b in known if b["stage"] == 2)
+    rows = {r["name"]: r for r in read_csv(os.path.join(R, "resnet50_layers.csv"))}
+
+    w("## Validation summary (frozen baseline)")
+    w("")
+    w(f"Frozen on 13 Dec 2026 at commit {rev}. We stopped tuning the simulator against the paper here. "
+      "Later changes are measured against these numbers, and this section is regenerated from the same result "
+      "files as the rest of the report. All throughput is at 1 GHz. The paper does not state the clock of its "
+      "measurements.")
+    w("")
+    w("| comparison | ours | paper | gap | best explanation |")
+    w("|---|---:|---:|---:|---|")
+    w(f"| ResNet-50, batch 1 | {n50['ips_1GHz']:,.0f} IPS | {n50['paper_ips']:,} IPS | {gap50:+.1f}% | "
+      f"Close, partly because two errors cancel (see below). At 0.9 GHz the gap would be {gap50_09:+.1f}%. |")
+    for d in (101, 152):
+        w(f"| ResNet-{d}, projected the paper's way | {1e9 / proj[d]['cycles']:,.0f} IPS | {nets[d]['paper_ips']:,} IPS | "
+          f"{pgap[d]:+.1f}% | Our {stg} blocks cost more than the paper's (below). The full simulation "
+          f"({nets[d]['ips_1GHz']:,.0f} IPS, {fgap[d]:+.1f}%) is timing-only because some weight tiles alias. |")
+    w(f"| Roofline, compiler series, below 64 ops/B | | | {min(lo):+.0f}% to {max(lo):+.0f}% | Our stream-register "
+      "model cannot overlap the next weight load with the current activation stream on one hemisphere. Open. |")
+    w(f"| Roofline, compiler series, 64 ops/B and up | | | {min(hi):+.0f}% to {max(hi):+.0f}% | Within the error "
+      "of reading values off Fig. 9. |")
+    w(f"| Roofline, hand-generated series | | | within {hand_max:.0f}% | Nothing was fitted to this series. |")
+    w(f"| Any assumed latency halved or doubled, ResNet-50 | | | at most {100.0 * worst / sbase:.1f}% | The "
+      "result does not hinge on the assumed values. |")
+    w("")
+    w("### Why the stage-3 block costs more than the paper implies while ResNet-50 is within 2%")
+    w("")
+    w("The paper reports only whole-network numbers, so its block costs are inferred. ResNet-101 adds "
+      f"{n101_blocks(proj)} stage-3 blocks to ResNet-50, so the paper's stage-3 block costs "
+      f"({t[101]:,.0f} - {t[50]:,.0f}) / {n101_blocks(proj)} = {b3['paper']:,.0f} cycles. ResNet-152 adds "
+      f"{proj[152]['extra'][1]} stage-2 and {proj[152]['extra'][2]} stage-3 blocks, which leaves "
+      f"{b2['paper']:,.0f} cycles per stage-2 block. This assumes the paper projected the way it says it did "
+      "(Sec. IV-F).")
+    w("")
+    w("| stage | channels (mid / out) | our block | paper's block | ours vs paper | our MXM floor | "
+      "MXM floor without padding | MAC-slot use |")
+    w("|---|---|---:|---:|---:|---:|---:|---:|")
+    ch = {0: "64 / 256", 1: "128 / 512", 2: "256 / 1024", 3: "512 / 2048"}
+    for b in blocks:
+        pp = f"{b['paper']:,.0f}" if b["paper"] is not None else "not implied"
+        vs = f"{100.0 * (b['ours'] / b['paper'] - 1):+.0f}%" if b["paper"] is not None else ""
+        w(f"| {b['stage'] + 1} | {ch[b['stage']]} | {b['ours']:,.0f} | {pp} | {vs} | {b['floor']:,.0f} | "
+          f"{b['ideal']:,.0f} | {100.0 * b['eff']:.0f}% |")
+    w("")
+    w("*Our MXM floor* is the block's multiply vectors spread evenly over the 4 planes. *MAC-slot use* is the "
+      "share of the MAC slots in those vectors that do real work. The rest is zero padding, because every "
+      "channel group is padded to a 320-lane vector and every weight tile to 320 x 320.")
+    w("")
+    w(f"* **Where we are slower.** ResNet-50 has {count[1]} stage-2 and {count[2]} stage-3 blocks. At our block "
+      f"costs they take {ours_known:,.0f} cycles, against {paper_known:,.0f} at the paper's, so "
+      f"{ours_known - paper_known:,.0f} cycles slower.")
+    w(f"* **So something else is faster.** Our whole run is only {n50['cycles'] - t[50]:,.0f} cycles slower than "
+      f"the paper's, so everything outside those blocks (stem, stage 1, stage 4, downsampling blocks, FC) takes "
+      f"{ours_rest:,.0f} cycles for us and {paper_rest:,.0f} for the paper. That part is "
+      f"{paper_rest - ours_rest:,.0f} cycles ({100.0 * (paper_rest / ours_rest - 1):.0f}%) faster in our model.")
+    w(f"* **Why our blocks are slower: padding.** The paper's stage-2 block ({b2['paper']:,.0f} cycles) is shorter "
+      f"than our MXM floor for it ({b2['floor']:,.0f}). No schedule of our lowering could match it, so the paper's "
+      f"compiler must issue fewer multiply vectors there. Ours uses only {100.0 * b2['eff']:.0f}% of its MAC slots "
+      f"in stage 2, because 128-channel tensors are padded to 320 lanes. In stage 3 our floor "
+      f"({b3['floor']:,.0f}) is below the paper's block, so padding is not the whole story. Our stage-3 block is "
+      f"{b3['ours'] / b3['floor']:.1f}x its MXM floor, most likely from pipeline depth between dependent "
+      "convolutions. We have not measured this split.")
+    w(f"* **Why the rest is faster: work we leave out.** Two simplifications favor us. (1) conv1 runs as a dense "
+      f"147-channel 1x1 convolution over an im2col image prepared on the host, and it finishes at cycle "
+      f"{int(rows['conv1']['last_cycle']):,}. The paper does not say how it runs conv1. If its chip does the 7x7 "
+      "stride-2 convolution on the 3-channel image itself, conv1 costs it more than it costs us. (2) Host I/O is excluded. The image is already in "
+      "MEM at cycle 0, and the paper's measured latency may include moving it onto the chip. Stage 1 is "
+      f"unlikely to be the faster part, since its 64-channel tensors use only {100.0 * blocks[0]['eff']:.0f}% of "
+      "our MAC slots and the stage-2 evidence says the paper packs narrow tensors better than we do.")
+    pct = sorted(100.0 * (b["ours"] / b["paper"] - 1) for b in known)
+    w(f"* **What this means.** The ResNet-50 match comes partly from cancellation. Our repeated blocks are "
+      f"{pct[0]:.0f}% to {pct[-1]:.0f}% slower than the paper's, and our fixed part is faster because it leaves "
+      "work out. Per-block cost "
+      "is the more trustworthy comparison, and it matters more for deeper networks. The next check is the "
+      "paper's text, for what its 49 us includes.")
+    w("")
+
+
+def n101_blocks(proj):
+    return sum(proj[101]["extra"].values())
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--results", default=os.path.join(ROOT, "results"))
@@ -90,6 +235,7 @@ def main():
     w("")
     w(f"Tests: {passed} passed, {failed} failed (`results/tests.log`).")
     w("")
+    validation_section(R, a.planning, nets, paper_projection(R, base), w)
     w("## ResNet")
     w("")
     w("| model | cycles | IPS @ 0.9 GHz | latency @ 0.9 GHz | IPS @ 1 GHz | paper IPS | check |")
@@ -406,6 +552,41 @@ def main():
       "ResNet's max pool does not use the SXM: in our layout every pixel is its own MEM word, so each of the 9 "
       "taps is the same lanes of a different word and nothing has to move across lanes. The paper's max pool "
       "(Fig. 11) needs Transpose16 and Rotate because its layout keeps a spatial dimension inside the word.")
+    w("")
+    w("### Against the PyTorch reference (`make ref-check`, `results/llama_ref_check.csv`)")
+    w("")
+    refp = os.path.join(R, "llama_ref_check.csv")
+    if not os.path.exists(refp):
+        w("Not run: this needs torch and transformers (`pip install -r requirements.txt`), and the Python that "
+          "ran `make` has neither.")
+    else:
+        rr = read_csv(refp)
+        w(f"The reference is Hugging Face's `LlamaForCausalLM` with the toy config (`scripts/llama_ref.py`): "
+          f"{rr[0]['layers']} layers, vocab {int(rr[0]['vocab']):,}, tied embeddings, float32. Its weights and a 64-token "
+          "prompt are exported, quantized to int8 per matrix, compiled, scheduled and simulated (`llama --ref`). "
+          "Logits are compared per token; cosine is the mean over the 64 tokens, top-1 is the share of tokens whose "
+          "most likely next token is the same.")
+        w("")
+        w("| weight init std | largest attention weight (mean) | cycles | simulator vs its integer reference | "
+          "PyTorch vs C++ fp32, same int8 weights | C++ fp32 (int8 weights) vs PyTorch | simulator (all int8) vs PyTorch |")
+        w("|---:|---:|---:|---|---|---|---|")
+        for r in rr:
+            w(f"| {r['init_std']} | {float(r['ref_mean_peak_attention']):.2f} | {int(r['cycles']):,} | "
+              f"{'bit-exact' if r['bit_exact'] == '1' else '**MISMATCH**'} | cosine {r['same_weights_cosine']}, top-1 {r['same_weights_top1']} | "
+              f"cosine {r['fp32_cosine']}, top-1 {r['fp32_top1']} | cosine {r['sim_cosine']}, top-1 {r['sim_top1']} |")
+        w("")
+        w("Reading the columns left to right: the simulator computes exactly what the integer model defines; with "
+          "identical weights the C++ float model and PyTorch agree, so the model definition (RMSNorm, RoPE, "
+          "attention, SwiGLU, tied head) is the same as Hugging Face's; rounding the weights to int8 costs the third "
+          "column; rounding the activations to int8 as well costs the fourth. The two rows differ only in how "
+          "peaked attention is: Hugging Face's default init (0.02) gives almost uniform attention, which barely "
+          "exercises the softmax, so the second row uses a larger init. These weights are random, so logit margins "
+          "are small and top-1 is a harsh measure; nothing here is tuned (per-matrix scales, no per-channel "
+          "scales, no calibration beyond this one prompt).")
+        w("")
+        w(f"This run uses the reference's vocab ({int(rr[0]['vocab']):,}, {int(rr[0]['vocab']) // 320} LM-head tiles, "
+          f"tied to the embedding table), so it takes {int(rr[0]['cycles']):,} cycles; the other toy-Llama numbers "
+          "in this section use the built-in random network with vocab 640 and a separate head.")
     w("")
     w("### Timing breakdown per operator")
     w("")

@@ -7,6 +7,39 @@ Do not edit by hand. Batch 1, host I/O excluded, Sync preamble and superlane sta
 
 Tests: 22 passed, 0 failed (`results/tests.log`).
 
+## Validation summary (frozen baseline)
+
+Frozen on 13 Dec 2026 at commit 024887e plus uncommitted changes. We stopped tuning the simulator against the paper here. Later changes are measured against these numbers, and this section is regenerated from the same result files as the rest of the report. All throughput is at 1 GHz. The paper does not state the clock of its measurements.
+
+| comparison | ours | paper | gap | best explanation |
+|---|---:|---:|---:|---|
+| ResNet-50, batch 1 | 19,984 IPS | 20,400 IPS | -2.0% | Close, partly because two errors cancel (see below). At 0.9 GHz the gap would be -11.8%. |
+| ResNet-101, projected the paper's way | 13,038 IPS | 14,300 IPS | -8.8% | Our stage 2 and stage 3 blocks cost more than the paper's (below). The full simulation (12,361 IPS, -13.6%) is timing-only because some weight tiles alias. |
+| ResNet-152, projected the paper's way | 9,310 IPS | 10,700 IPS | -13.0% | Our stage 2 and stage 3 blocks cost more than the paper's (below). The full simulation (8,799 IPS, -17.8%) is timing-only because some weight tiles alias. |
+| Roofline, compiler series, below 64 ops/B | | | -9% to -3% | Our stream-register model cannot overlap the next weight load with the current activation stream on one hemisphere. Open. |
+| Roofline, compiler series, 64 ops/B and up | | | -3% to +1% | Within the error of reading values off Fig. 9. |
+| Roofline, hand-generated series | | | within 8% | Nothing was fitted to this series. |
+| Any assumed latency halved or doubled, ResNet-50 | | | at most 3.4% | The result does not hinge on the assumed values. |
+
+### Why the stage-3 block costs more than the paper implies while ResNet-50 is within 2%
+
+The paper reports only whole-network numbers, so its block costs are inferred. ResNet-101 adds 17 stage-3 blocks to ResNet-50, so the paper's stage-3 block costs (69,930 - 49,020) / 17 = 1,230 cycles. ResNet-152 adds 4 stage-2 and 30 stage-3 blocks, which leaves 1,884 cycles per stage-2 block. This assumes the paper projected the way it says it did (Sec. IV-F).
+
+| stage | channels (mid / out) | our block | paper's block | ours vs paper | our MXM floor | MXM floor without padding | MAC-slot use |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | 64 / 256 | 5,313 | not implied |  | 3,920 | 533 | 14% |
+| 2 | 128 / 512 | 2,581 | 1,884 | +37% | 1,960 | 533 | 27% |
+| 3 | 256 / 1024 | 1,568 | 1,230 | +27% | 833 | 533 | 64% |
+| 4 | 512 / 2048 | 1,988 | not implied |  | 784 | 533 | 68% |
+
+*Our MXM floor* is the block's multiply vectors spread evenly over the 4 planes. *MAC-slot use* is the share of the MAC slots in those vectors that do real work. The rest is zero padding, because every channel group is padded to a 320-lane vector and every weight tile to 320 x 320.
+
+* **Where we are slower.** ResNet-50 has 4 stage-2 and 6 stage-3 blocks. At our block costs they take 19,735 cycles, against 14,918 at the paper's, so 4,817 cycles slower.
+* **So something else is faster.** Our whole run is only 1,021 cycles slower than the paper's, so everything outside those blocks (stem, stage 1, stage 4, downsampling blocks, FC) takes 30,306 cycles for us and 34,102 for the paper. That part is 3,795 cycles (13%) faster in our model.
+* **Why our blocks are slower: padding.** The paper's stage-2 block (1,884 cycles) is shorter than our MXM floor for it (1,960). No schedule of our lowering could match it, so the paper's compiler must issue fewer multiply vectors there. Ours uses only 27% of its MAC slots in stage 2, because 128-channel tensors are padded to 320 lanes. In stage 3 our floor (833) is below the paper's block, so padding is not the whole story. Our stage-3 block is 1.9x its MXM floor, most likely from pipeline depth between dependent convolutions. We have not measured this split.
+* **Why the rest is faster: work we leave out.** Two simplifications favor us. (1) conv1 runs as a dense 147-channel 1x1 convolution over an im2col image prepared on the host, and it finishes at cycle 3,370. The paper does not say how it runs conv1. If its chip does the 7x7 stride-2 convolution on the 3-channel image itself, conv1 costs it more than it costs us. (2) Host I/O is excluded. The image is already in MEM at cycle 0, and the paper's measured latency may include moving it onto the chip. Stage 1 is unlikely to be the faster part, since its 64-channel tensors use only 14% of our MAC slots and the stage-2 evidence says the paper packs narrow tensors better than we do.
+* **What this means.** The ResNet-50 match comes partly from cancellation. Our repeated blocks are 27% to 37% slower than the paper's, and our fixed part is faster because it leaves work out. Per-block cost is the more trustworthy comparison, and it matters more for deeper networks. The next check is the paper's text, for what its 49 us includes.
+
 ## ResNet
 
 | model | cycles | IPS @ 0.9 GHz | latency @ 0.9 GHz | IPS @ 1 GHz | paper IPS | check |
@@ -159,6 +192,19 @@ All three are bit-exact against their own integer reference. The second row is t
 The maximum costs **867 cycles (15.7%)**, 434 per layer. Most of that is distance, not SXM work: the scores pipeline is 470 cycles deep, of which 378 are stream-register hops (each round trip crosses a whole hemisphere twice) and 63 are SXM latency. The run without the maximum clips scores at 8 instead; it is kept only for this comparison.
 
 SXM timing is not in the paper, so it is assumed [A]: a lane shift takes 20 cycles (it moves data between superlanes, which run one cycle apart, the same reasoning as the MXM's 20) and Select takes 1. The sweep below shows how much those choices matter. All seven SXM instructions of Table I run in the simulator and are unit-tested (`src/tests.cpp`, test 9); the model uses shift and select only. ResNet's max pool does not use the SXM: in our layout every pixel is its own MEM word, so each of the 9 taps is the same lanes of a different word and nothing has to move across lanes. The paper's max pool (Fig. 11) needs Transpose16 and Rotate because its layout keeps a spatial dimension inside the word.
+
+### Against the PyTorch reference (`make ref-check`, `results/llama_ref_check.csv`)
+
+The reference is Hugging Face's `LlamaForCausalLM` with the toy config (`scripts/llama_ref.py`): 2 layers, vocab 3,200, tied embeddings, float32. Its weights and a 64-token prompt are exported, quantized to int8 per matrix, compiled, scheduled and simulated (`llama --ref`). Logits are compared per token; cosine is the mean over the 64 tokens, top-1 is the share of tokens whose most likely next token is the same.
+
+| weight init std | largest attention weight (mean) | cycles | simulator vs its integer reference | PyTorch vs C++ fp32, same int8 weights | C++ fp32 (int8 weights) vs PyTorch | simulator (all int8) vs PyTorch |
+|---:|---:|---:|---|---|---|---|
+| 0.02 | 0.04 | 6,630 | bit-exact | cosine 1.000000, top-1 1.000 | cosine 0.9995, top-1 1.000 | cosine 0.9963, top-1 0.906 |
+| 0.08 | 0.38 | 6,630 | bit-exact | cosine 1.000000, top-1 1.000 | cosine 0.9975, top-1 0.859 | cosine 0.9898, top-1 0.766 |
+
+Reading the columns left to right: the simulator computes exactly what the integer model defines; with identical weights the C++ float model and PyTorch agree, so the model definition (RMSNorm, RoPE, attention, SwiGLU, tied head) is the same as Hugging Face's; rounding the weights to int8 costs the third column; rounding the activations to int8 as well costs the fourth. The two rows differ only in how peaked attention is: Hugging Face's default init (0.02) gives almost uniform attention, which barely exercises the softmax, so the second row uses a larger init. These weights are random, so logit margins are small and top-1 is a harsh measure; nothing here is tuned (per-matrix scales, no per-channel scales, no calibration beyond this one prompt).
+
+This run uses the reference's vocab (3,200, 10 LM-head tiles, tied to the embedding table), so it takes 6,630 cycles; the other toy-Llama numbers in this section use the built-in random network with vocab 640 and a separate head.
 
 ### Timing breakdown per operator
 
