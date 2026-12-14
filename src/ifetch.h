@@ -33,6 +33,8 @@ struct IfetchOptions {
     int chunk_bytes = 640;    // max bytes per refill (Ifetch + Repeat 1 = 2 x 320 B) [P col. 12]
     int candidates = 8;       // MEM slices tried per Ifetch, nearest to the IQ first
     int mem_headroom = 48;    // spare bytes per piece of a MEM IQ, for text Reads placed on it later
+    int fetch_reserve = 11;   // bytes per piece for the next Ifetch's fetch-way entries: 2 NOPs, Ifetch, Repeat, Sync NOP;
+                              // each byte more covers one more 65535-cycle NOP of an idle gap (long programs)
 };
 
 struct IfetchStats {

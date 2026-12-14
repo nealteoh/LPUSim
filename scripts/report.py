@@ -336,8 +336,49 @@ def smollm_section(R, w):
           "V^T costs 192 ABCs per layer per token, because the new token's V entries land in one lane of every "
           "V^T row, so the rows are rebuilt from a token-major staging tile.")
     w("")
-    w("Not modeled: the argmax on the logits, the host round trip, and real SmolLM weights. Prefill (TTFT) is "
-      "the next step.")
+    prefill_section(R, w)
+    w("Not modeled: the argmax on the logits, the host round trip, and real SmolLM weights.")
+    w("")
+
+
+def prefill_section(R, w):
+    """SmolLM-135M prefill (TTFT) as one program (scripts/smollm_runs.py, compile_prefill in src/smollm.h)."""
+    path = os.path.join(R, "smollm_prefill.csv")
+    if not os.path.exists(path):
+        return
+    rows = read_csv(path)
+    nmax = max(int(r["prompt"]) for r in rows)
+    best = min((r for r in rows if int(r["prompt"]) == nmax), key=lambda r: int(r["cycles"]))
+    w("### Prefill (TTFT, `results/smollm_prefill.csv`)")
+    w("")
+    w("The prompt runs as one program too: N tokens from an empty KV cache, in passes of tc tokens (tc divides "
+      "320). Each pass runs all 30 layers on its tc tokens, with every pipeline carrying tc tokens at once, and "
+      "writes their K rows and V^T columns into the cache. The next pass attends to them under a causal mask. TTFT is the "
+      "cycle the last token's logits are written. Every run is bit-exact against the golden prefill model, "
+      "including the whole KV cache it leaves behind, with 0 violations.")
+    w("")
+    w("| prompt N | tokens per pass | passes | TTFT (cycles) | us @ 1 GHz | prompt tokens/s @ 1 GHz | KV (MB) | activations (MB) | text (MB) |")
+    w("|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for r in rows:
+        w(f"| {int(r['prompt']):,} | {r['chunk']} | {r['passes']} | {int(r['cycles']):,} | {float(r['us_at_1GHz']):,.1f} | "
+          f"{int(r['prompt_tokens_per_s']):,} | {r['kv_MB']} | {r['activation_area_MB']} | {r['text_MB']} |")
+    w("")
+    w(f"* The largest prompt that fits is {nmax:,} tokens (TTFT {int(best['cycles']):,} cycles = "
+      f"{float(best['us_at_1GHz']) / 1e3:.2f} ms with {best['chunk']} tokens per pass); 720 does not. What runs out is "
+      "MEM for instruction text: the program has no loops, so every pass carries its own copy of all 30 layers' "
+      f"instructions ({best['text_MB']} MB at {nmax:,} tokens). Larger passes need less text but a larger "
+      "activation area (about 19 x tc words per bank and region), so tc = 40 fits where 64 does not.")
+    w("* The time is not the matrix work. The softmax maximum over a K tile's 320 lanes runs on the SXMs as four "
+      "pipelines of 9 x tc vectors per layer and pass (rotations by w, 2w, 3w, 4w for w = 1, 5, 25, 125), so "
+      "scores+max is the largest operator. The scores are computed three times, for the maximum, the sum and "
+      "A.V, because storing them would cost 9 x tc int32 words per K tile.")
+    ops_path = os.path.join(R, f"smollm_ops_prefill{nmax}.csv")
+    if os.path.exists(ops_path):
+        ops = read_csv(ops_path)
+        total = sum(float(r["adds"]) for r in ops)
+        top = sorted(ops, key=lambda r: -float(r["adds"]))[:3]
+        w("* Largest operators at N = " + f"{nmax:,} (`results/{os.path.basename(ops_path)}`): " +
+          ", ".join(f"{r['operator']} {100 * float(r['adds']) / total:.0f}%" for r in top) + ".")
     w("")
 
 

@@ -14,6 +14,7 @@ using namespace lpu::sim;
 using namespace lpu::sched;
 
 namespace {
+constexpr std::array<int, 4> kRotP = {1, 5, 25, 125};   // prefill max rounds: rotations by w, 2w, 3w, 4w
 std::size_t U(int i) { return static_cast<std::size_t>(i); }
 const llama::Net& no_net() { static const llama::Net n; return n; }   // the toy's Net is not used
 std::uint8_t b8(int v) { return static_cast<std::uint8_t>(static_cast<std::int8_t>(v)); }
@@ -45,7 +46,7 @@ SmolCompiler::SmolCompiler(const Net& net, Simulator& loader, Scheduler& sch, co
             const int lo = b * kBankWords + 1;   // word 0 of each bank stays zero
             cptr_[U(g)][U(b)] = lo;
             aptr_[U(g)][U(b)] = ahigh_[U(g)][U(b)] = lo + kConstW;
-            if (Floorplan::mem_index(g) < kAct) next_[U(g)][U(b)] = lo + kConstW + 2 * kRegW;   // instruction text goes above
+            if (Floorplan::mem_index(g) < kAct) next_[U(g)][U(b)] = lo + kConstW + 2 * reg_w_;   // instruction text goes above
         }
 }
 
@@ -57,10 +58,12 @@ void SmolCompiler::region(int r) {
     if (!reuse_) return;
     for (int g = 0; g < kMemSlices; ++g)
         if (Floorplan::mem_index(g) < kAct)
-            for (int b = 0; b < 2; ++b) aptr_[U(g)][U(b)] = b * kBankWords + 1 + kConstW + r * kRegW;
+            for (int b = 0; b < 2; ++b) aptr_[U(g)][U(b)] = b * kBankWords + 1 + kConstW + r * reg_w_;
 }
 
-Buf SmolCompiler::act(bool west, int copies, int n, const std::vector<const Buf*>& avoid) {
+// bank >= 0 forces the bank (prefill: a pipeline that reads one buffer while it writes another on the
+// same slices for n_ cycles needs them in different banks).
+Buf SmolCompiler::act(bool west, int copies, int n, const std::vector<const Buf*>& avoid, int bank) {
     std::vector<int> cand;
     for (int i = 0; i < kAct; ++i) {
         const int g = Floorplan::mem_global(west, i);
@@ -73,11 +76,12 @@ Buf SmolCompiler::act(bool west, int copies, int n, const std::vector<const Buf*
     Buf b;
     b.slices.assign(cand.begin(), cand.begin() + copies);
     b.bank = flip_++ % 2;
+    if (bank >= 0) b.bank = bank;
     b.n = n;
-    const int limit = b.bank * kBankWords + 1 + kConstW + (reuse_ ? (cur_region_ + 1) * kRegW : 2 * kRegW);
+    const int limit = b.bank * kBankWords + 1 + kConstW + (reuse_ ? (cur_region_ + 1) * reg_w_ : 2 * reg_w_);
     for (int g : b.slices) { b.base = std::max(b.base, aptr_[U(g)][U(b.bank)]); use_[U(g)]++; }
     if (b.base + n > limit) throw std::runtime_error("smollm: activation region full");
-    region_peak_[U(cur_region_)] = std::max(region_peak_[U(cur_region_)], b.base + n - (limit - kRegW));
+    region_peak_[U(cur_region_)] = std::max(region_peak_[U(cur_region_)], b.base + n - (limit - reg_w_));
     for (int g : b.slices) {
         aptr_[U(g)][U(b.bank)] = b.base + n;
         ahigh_[U(g)][U(b.bank)] = std::max(ahigh_[U(g)][U(b.bank)], b.base + n);
@@ -86,12 +90,12 @@ Buf SmolCompiler::act(bool west, int copies, int n, const std::vector<const Buf*
     return b;
 }
 
-SmolCompiler::Vec SmolCompiler::act2(bool west, int copies, const std::vector<const Buf*>& avoid) {
+SmolCompiler::Vec SmolCompiler::act2(bool west, int copies, const std::vector<const Buf*>& avoid, std::array<int, 2> bank) {
     Vec v;
-    v[0] = act(west, copies, 1, avoid);
+    v[0] = act(west, copies, n_, avoid, bank[0]);   // n_ tokens, one word each
     std::vector<const Buf*> a1 = avoid;
     a1.push_back(&v[0]);
-    v[1] = act(west, copies, 1, a1);
+    v[1] = act(west, copies, n_, a1, bank[1]);
     return v;
 }
 
@@ -145,12 +149,13 @@ Tile SmolCompiler::tile(bool west, bool runtime, const std::function<void(int, V
     struct Slot { int g, bank, base, free; bool act; };
     std::vector<Slot> slots;
     std::vector<int> busy;
-    for (const Buf* c : {&cos_, &sin_, &gmask_[0], &gmask_[1], &gmask_[2], &bias_, &unit_, &amask_})
+    for (const Buf* c : {&cos_, &sin_, &gmask_[0], &gmask_[1], &gmask_[2], &bias_, &unit_, &amask_, &cos_tab_, &sin_tab_, &tri_})
         busy.insert(busy.end(), c->slices.begin(), c->slices.end());
     for (int i = 0; i < kMemPerHem; ++i) {
         const int g = Floorplan::mem_global(west, i);
         const bool in_act = i < kAct;
-        if (runtime && in_act && std::find(busy.begin(), busy.end(), g) != busy.end()) continue;
+        if (runtime && std::find(busy.begin(), busy.end(), g) != busy.end()) continue;
+        if (runtime && in_act && prefill_) continue;   // prefill writes n_ rows while it reads activations there
         Slot best{g, -1, 0, -1, in_act};
         for (int b = 0; b < 2; ++b) {
             const int fr = (b + 1) * kBankWords - next_[U(g)][U(b)];
@@ -206,8 +211,8 @@ int SmolCompiler::rotate(Pipe& P, int e, int w, bool west, int set, const Buf* s
     return sx(P, west, kSxmSelA + set, Opcode::SxmSelect, 0, {-1, n, s, rd_const(P, *sel)}, 4);
 }
 
-// Vector 3g + j (query head 3g + j, masked to group g) = word j of group g's buffer: one edge fed by three
-// reads, each covering three of the nine vectors.
+// Vector (3g + j) n + t (query head 3g + j of token t, masked to group g) = word j n + t of group g's
+// buffer: one edge fed by three reads, each covering a third of the 9n vectors.
 int SmolCompiler::rd_heads(Pipe& P, const std::array<Buf, 3>& mq, int pref) {
     const int e = P.p.add_edge(1);
     for (int g = 0; g < 3; ++g) {
@@ -219,9 +224,100 @@ int SmolCompiler::rd_heads(Pipe& P, const std::array<Buf, 3>& mq, int pref) {
         }
         if (sl < 0) throw std::runtime_error("smollm: pipeline " + P.p.name + " needs another replica of the masked q");
         P.rd.push_back(sl);
-        P.p.produce(P.p.add_op(mem_read(sl, b.base, 3, 3 * g)), e, 0, 1);
+        P.p.produce(P.p.add_op(mem_read(sl, b.base, 3 * n_, 3 * n_ * g)), e, 0, 1);
     }
     return e;
+}
+
+// Rows off .. off + n_ - 1 of b, reps times over (vector r n_ + m = row off + m): one edge, reps reads.
+int SmolCompiler::rd_rep(Pipe& P, const Buf& b, int off, int reps) {
+    const int g = b.slices[0];
+    if (std::find(P.rd.begin(), P.rd.end(), g) != P.rd.end()) throw std::runtime_error("smollm: pipeline " + P.p.name + " reads a table from a slice it already reads");
+    P.rd.push_back(g);
+    const int e = P.p.add_edge(1);
+    for (int r = 0; r < reps; ++r) P.p.produce(P.p.add_op(mem_read(g, b.base + off, n_, r * n_)), e, 0, 1);
+    return e;
+}
+
+// Word w of b for vectors w n_ .. w n_ + n_ - 1 (address stride 0 in each read).
+int SmolCompiler::rd_words(Pipe& P, const Buf& b, int words) {
+    const int g = b.slices[0];
+    if (std::find(P.rd.begin(), P.rd.end(), g) != P.rd.end()) throw std::runtime_error("smollm: pipeline " + P.p.name + " reads a constant from a slice it already reads");
+    P.rd.push_back(g);
+    const int e = P.p.add_edge(1);
+    for (int w = 0; w < words; ++w) {
+        POp o = mem_read(g, b.base + w, n_, w * n_);
+        o.stride = 0;
+        o.label = "read const";
+        P.p.produce(P.p.add_op(o), e, 0, 1);
+    }
+    return e;
+}
+
+// n words in `copies` tile slices of one side (one base address), bump-allocated for good.
+Buf SmolCompiler::pool_buf(bool west, int copies, int n, const std::vector<const Buf*>& avoid) {
+    const int bank = flip_++ % 2;
+    std::vector<int> cand;
+    for (int i = kAct; i < kMemPerHem; ++i) {
+        const int g = Floorplan::mem_global(west, i);
+        bool skip = false;
+        for (const Buf* b : avoid) skip = skip || std::find(b->slices.begin(), b->slices.end(), g) != b->slices.end();
+        if (!skip) cand.push_back(g);
+    }
+    std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return next_[U(a)][U(bank)] < next_[U(b)][U(bank)]; });
+    if (static_cast<int>(cand.size()) < copies) throw std::runtime_error("smollm: not enough tile slices for a buffer");
+    Buf b;
+    b.slices.assign(cand.begin(), cand.begin() + copies);
+    b.bank = bank;
+    b.n = n;
+    for (int g : b.slices) b.base = std::max(b.base, next_[U(g)][U(bank)]);
+    if (b.base + n > (bank + 1) * kBankWords) throw std::runtime_error("smollm: MEM full (buffer)");
+    for (int g : b.slices) next_[U(g)][U(bank)] = b.base + n;
+    aux_words += static_cast<std::uint64_t>(n) * b.slices.size();
+    return b;
+}
+
+// Per-vector maximum over the 320 lanes of the int32 edge m, left in every lane. The VXM drives one
+// direction per result, so the value both SXMs need is computed twice.
+int SmolCompiler::max_tree(Pipe& P, int m) {
+    int mw = vx(P, Opcode::VxmMax, m, 4, -1, 0, 4, INT32_MIN), me = vx(P, Opcode::VxmMax, m, 4, -1, 0, 4, INT32_MIN);
+    for (std::size_t r = 0; r < kRot.size(); ++r) {
+        const int w = kRot[r];
+        const int a = vx(P, Opcode::VxmMax, rotate(P, mw, 0, true, 1, nullptr), 4, rotate(P, mw, w, true, 0, &sel_w_[r]), 4, 4, 0);
+        const int b = vx(P, Opcode::VxmMax, rotate(P, me, 2 * w, false, 0, &sel_e_[2 * r]), 4,
+                         rotate(P, me, 3 * w, false, 1, &sel_e_[2 * r + 1]), 4, 4, 0);
+        mw = vx(P, Opcode::VxmMax, a, 4, b, 4, 4, 0);
+        if (r + 1 < kRot.size()) me = vx(P, Opcode::VxmMax, a, 4, b, 4, 4, 0);
+    }
+    return vx(P, Opcode::VxmMax, rotate(P, mw, 0, true, 1, nullptr), 4, rotate(P, mw, kLastRot, true, 0, &sel_w_[kRot.size()]), 4, 4, 0);
+}
+
+// Prefill: the per-vector maximum over 320 lanes of the int32 vectors in tree_[0] (both replicas), into
+// out. Round r takes the max of the vector and its rotations by w, 2w (West SXM), 3w, 4w (East SXM), w =
+// 1, 5, 25, 125, so the window of lanes each lane has seen grows 1 -> 5 -> 25 -> 125 -> 625 >= 320. One
+// pipeline per round (a round uses every shifter set once; with 9 n_ vectors a pipeline cannot reuse
+// one); replica 1 gives the unrotated copy, which meets the rotated ones without waiting.
+void SmolCompiler::max_rounds(const std::string& pre, const Buf& out) {
+    for (std::size_t r = 0; r < kRotP.size(); ++r) {
+        const std::array<Buf, 2>& in = tree_[r % 2];
+        Pipe P = pipe(pre + "max " + std::to_string(r), kQHeads * n_);
+        const int m = rd32(P, in[0]);
+        const int mw = vx(P, Opcode::VxmMax, m, 4, -1, 0, 4, INT32_MIN), me = vx(P, Opcode::VxmMax, m, 4, -1, 0, 4, INT32_MIN);
+        const int w = kRotP[r];
+        const Buf* sel = &sel_p_[4 * r];
+        const int a = vx(P, Opcode::VxmMax, rotate(P, mw, w, true, 0, sel), 4, rotate(P, mw, 2 * w % kLanes, true, 1, sel + 1), 4, 4, 0);
+        const int b = vx(P, Opcode::VxmMax, rotate(P, me, 3 * w % kLanes, false, 0, sel + 2), 4,
+                         rotate(P, me, 4 * w % kLanes, false, 1, sel + 3), 4, 4, 0);
+        const int y = vx(P, Opcode::VxmMax, vx(P, Opcode::VxmMax, a, 4, b, 4, 4, 0), 4, rd32(P, in[1]), 4, 4, 0);
+        if (r + 1 < kRotP.size()) {
+            for (const Buf& o : tree_[(r + 1) % 2]) wr32(P, y, o);
+        } else {   // and max - bias, so the softmax of the current chunk's keys needs no mask (s + bias - m = s - (m - bias))
+            wr32(P, y, out);
+            const int bias = vx(P, Opcode::VxmMul, rd_rep(P, tri_, last_, kQHeads), 1, -1, 0, 4, llama::kMaskBias / -64);
+            wr32(P, vx(P, Opcode::VxmSub, y, 4, bias, 4, 4, 0), mxb_);
+        }
+        place(P);
+    }
 }
 
 // RMSNorm of a 2-slab vector. Per lane u = -(x0^2 + x1^2) lies in [-32768, 0], so its high digit
@@ -229,7 +325,7 @@ int SmolCompiler::rd_heads(Pipe& P, const std::array<Buf, 3>& mq, int pref) {
 // ABCs on all-ones tiles. Each digit gets its own reads of x: a stream cannot wait.
 SmolCompiler::Vec SmolCompiler::norm(const std::string& name, const Vec& x, float c, int copies) {
     const Vec out = act2(false, copies, {&x[0], &x[1]});
-    Pipe P = pipe(name, 1);
+    Pipe P = pipe(name, n_);
     auto negsq = [&]() {
         const int a0 = rd(P, x[0]), a1 = rd(P, x[1]);
         const int t = vx(P, Opcode::VxmAdd, vx(P, Opcode::VxmMul, a0, 1, a0, 1, 4, 0), 4, vx(P, Opcode::VxmMul, a1, 1, a1, 1, 4, 0), 4, 4, 0);
@@ -249,10 +345,10 @@ SmolCompiler::Vec SmolCompiler::norm(const std::string& name, const Vec& x, floa
     return out;
 }
 
-void SmolCompiler::layer(int l, Vec& x) {
+void SmolCompiler::layer(int l, Vec& x, int reg) {
     const LayerW& L = snet_.layers[U(l)];
     LayerTiles& T = lt_[U(l)];
-    region(l % 2);
+    region(reg);
     layer_now_ = l;
     const std::string pre = std::to_string(l) + ".";
     // two input slabs, one tile each, summed in int32
@@ -267,19 +363,19 @@ void SmolCompiler::layer(int l, Vec& x) {
     keep("n1", n1, l);
 
     stage_ = "q,k,v";
-    const Buf q8 = act(true, 2, 3), k8 = act(true, 2, 1);
+    const Buf q8 = act(true, 2, 3 * n_), k8 = act(true, 2, n_);   // q8 word j n + t = Q word j of token t
     for (int j = 0; j < 3; ++j) {
-        Pipe P = pipe(pre + "q" + std::to_string(j), 1);
-        wr(P, requant(P, proj2(P, T.q[U(j)], n1, j % 2), L.rq, nullptr), view(q8, j, 1));
+        Pipe P = pipe(pre + "q" + std::to_string(j), n_);
+        wr(P, requant(P, proj2(P, T.q[U(j)], n1, j % 2), L.rq, nullptr), view(q8, j * n_, n_));
         place(P);
     }
     {
-        Pipe P = pipe(pre + "k", 1);
+        Pipe P = pipe(pre + "k", n_);
         wr(P, requant(P, proj2(P, T.k, n1, 1), L.rk, nullptr), k8);
         place(P);
     }
     {
-        Pipe P = pipe(pre + "v", 1);
+        Pipe P = pipe(pre + "v", n_);
         wr_tile(P, requant(P, proj2(P, T.v, n1, 0), L.rv, nullptr), T.S, last_);
         place(P);
     }
@@ -292,28 +388,42 @@ void SmolCompiler::layer(int l, Vec& x) {
     for (int g = 0; g < 3; ++g) {
         std::vector<const Buf*> av;
         for (int k = 0; k < g; ++k) av.push_back(&mq[U(k)]);
-        mq[U(g)] = act(true, 1, 3, av);
+        if (n_ > 1) {   // prefill: the A.V pipeline reads mq and amask; rope q reads q8 while it writes mq
+            av.push_back(&amask_);
+            av.push_back(&q8);
+        }
+        mq[U(g)] = act(true, 1, 3 * n_, av);
     }
-    auto rope = [&](Pipe& P, const Buf& src) {
+    // cos and sin of the tokens' positions: one word (decode), or rows t0_ .. of the tables, once per
+    // Q word (reps = 3) or once (K)
+    auto trig = [&](Pipe& P, const Buf& word, const Buf& table, int reps) {
+        if (n_ == 1) return rd_const(P, word);
+        return reps == 1 ? rd(P, table, 0, t0_) : rd_rep(P, table, t0_, reps);
+    };
+    auto rope = [&](Pipe& P, const Buf& src, int reps) {
         const int a = rd(P, src, 0), b = rd(P, src, 1);
         const int rb = vx(P, Opcode::VxmConvert, abc(P, perm_, b), 4, -1, 0, 1, 0);
-        const int ca = vx(P, Opcode::VxmMul, a, 1, rd_const(P, cos_), 1, 4, 0);
-        const int sb = vx(P, Opcode::VxmMul, rb, 1, rd_const(P, sin_), 1, 4, 0);
+        const int ca = vx(P, Opcode::VxmMul, a, 1, trig(P, cos_, cos_tab_, reps), 1, 4, 0);
+        const int sb = vx(P, Opcode::VxmMul, rb, 1, trig(P, sin_, sin_tab_, reps), 1, 4, 0);
         return vx(P, Opcode::VxmConvert, vx(P, Opcode::VxmAdd, ca, 4, sb, 4, 4, 0), 4, -1, 0, 1, 7);
     };
     {
-        Pipe P = pipe(pre + "rope q", 3);
-        const int qr = rope(P, q8);
+        Pipe P = pipe(pre + "rope q", 3 * n_);
+        const int qr = rope(P, q8, 3);
         for (int g = 0; g < 3; ++g)   // masked to KV group g: head 3g + j
             wr(P, vx(P, Opcode::VxmMul, qr, 1, rd_const(P, gmask_[U(g)]), 1, 1, 0), mq[U(g)]);
         place(P);
     }
     {
-        Pipe P = pipe(pre + "rope k", 1);
-        wr_tile(P, rope(P, k8), T.K[U(jl_)], last_);
+        Pipe P = pipe(pre + "rope k", n_);
+        wr_tile(P, rope(P, k8, 1), T.K[U(jl_)], last_);
         place(P);
     }
     for (int g = 0; g < 3; ++g) keep("mq", mq[U(g)], l, 3 * g);
+    Buf abuf;
+    if (n_ > 1) {
+        abuf = attention_prefill(l, mq);
+    } else {
 
     // V^T of the current chunk: ABC(e_j) on the staging tile gives row j of V^T
     stage_ = "V^T";
@@ -348,18 +458,7 @@ void SmolCompiler::layer(int l, Vec& x) {
             place(P);
             continue;
         }
-        // the VXM drives one direction per result, so the value both SXMs need is computed twice
-        int mw = vx(P, Opcode::VxmMax, m, 4, -1, 0, 4, INT32_MIN), me = vx(P, Opcode::VxmMax, m, 4, -1, 0, 4, INT32_MIN);
-        for (std::size_t r = 0; r < kRot.size(); ++r) {
-            const int w = kRot[r];
-            const int a = vx(P, Opcode::VxmMax, rotate(P, mw, 0, true, 1, nullptr), 4, rotate(P, mw, w, true, 0, &sel_w_[r]), 4, 4, 0);
-            const int b = vx(P, Opcode::VxmMax, rotate(P, me, 2 * w, false, 0, &sel_e_[2 * r]), 4,
-                             rotate(P, me, 3 * w, false, 1, &sel_e_[2 * r + 1]), 4, 4, 0);
-            mw = vx(P, Opcode::VxmMax, a, 4, b, 4, 4, 0);
-            if (r + 1 < kRot.size()) me = vx(P, Opcode::VxmMax, a, 4, b, 4, 4, 0);
-        }
-        mw = vx(P, Opcode::VxmMax, rotate(P, mw, 0, true, 1, nullptr), 4, rotate(P, mw, kLastRot, true, 0, &sel_w_[kRot.size()]), 4, 4, 0);
-        wr32(P, mw, mx);
+        wr32(P, max_tree(P, m), mx);
         place(P);
     }
     keep("mx", mx, l);
@@ -431,7 +530,7 @@ void SmolCompiler::layer(int l, Vec& x) {
     // A.V: ABC of p_h on the V^T tiles, int32 partial sums across chunks of 4 tiles; then masked to
     // head h's group lanes
     stage_ = "A.V";
-    const Buf abuf = act(true, 3, kQHeads, {&amask_});
+    abuf = act(true, 3, kQHeads, {&amask_});
     Buf part;
     for (int c0 = 0; c0 < nT_; c0 += 4) {
         const int c1 = std::min(nT_, c0 + 4);
@@ -452,24 +551,26 @@ void SmolCompiler::layer(int l, Vec& x) {
         wr(P, vx(P, Opcode::VxmMul, a8, 1, rd(P, amask_), 1, 1, 0), abuf);
         place(P);
     }
+    }   // decode attention
     keep("a", abuf, l);
 
     // merge heads j, 3 + j, 6 + j (disjoint lanes) into word j; O projection with the residual
     stage_ = "merge,o";
-    const Buf o = act(false, 3, 3, {&abuf});
+    const Buf o = act(false, 3, 3 * n_, {&abuf});   // word j n + t
     {
-        Pipe P = pipe(pre + "merge", 3);
-        int s = vx(P, Opcode::VxmAdd, rd(P, view(abuf, 0, 3)), 1, rd(P, view(abuf, 3, 3)), 1, 4, 0);
-        s = vx(P, Opcode::VxmAdd, s, 4, rd(P, view(abuf, 6, 3)), 1, 4, 0);
+        Pipe P = pipe(pre + "merge", 3 * n_);
+        int s = vx(P, Opcode::VxmAdd, rd(P, view(abuf, 0, 3 * n_)), 1, rd(P, view(abuf, 3 * n_, 3 * n_)), 1, 4, 0);
+        s = vx(P, Opcode::VxmAdd, s, 4, rd(P, view(abuf, 6 * n_, 3 * n_)), 1, 4, 0);
         wr(P, vx(P, Opcode::VxmConvert, s, 4, -1, 0, 1, 0), o);
         place(P);
     }
-    const Vec x1 = act2(true, 3);
+    const bool many = n_ > 1;   // prefill: the residual read and the result write overlap for n_ cycles
+    const Vec x1 = act2(true, 3, {}, many ? std::array<int, 2>{1 - x[0].bank, 1 - x[1].bank} : std::array<int, 2>{-1, -1});
     for (int s = 0; s < 2; ++s) {
-        Pipe P = pipe(pre + "o" + std::to_string(s), 1);
+        Pipe P = pipe(pre + "o" + std::to_string(s), n_);
         int acc = -1;
         for (int j = 0; j < 3; ++j) {
-            const int y = abc(P, T.o[U(s)][U(j)], rd(P, view(o, j, 1), j));
+            const int y = abc(P, T.o[U(s)][U(j)], rd(P, view(o, j * n_, n_), j));
             acc = acc < 0 ? y : vx(P, Opcode::VxmAdd, acc, 4, y, 4, 4, 0);
         }
         wr(P, requant(P, acc, L.ro, &x[U(s)]), x1[U(s)]);
@@ -483,20 +584,20 @@ void SmolCompiler::layer(int l, Vec& x) {
     keep("n2", n2, l);
 
     stage_ = "gate,up";
-    const Buf gb = act(true, 2, 5), ub = act(true, 1, 5, {&gb});
+    const Buf gb = act(true, 2, 5 * n_), ub = act(true, 1, 5 * n_, {&gb});   // word i n + t
     for (int i = 0; i < 5; ++i) {
-        Pipe P = pipe(pre + "gate,up " + std::to_string(i), 1);
-        wr(P, requant(P, proj2(P, T.gate[U(i)], n2, 0), L.rgate, nullptr), view(gb, i, 1));
-        wr(P, requant(P, proj2(P, T.up[U(i)], n2, 1), L.rup, nullptr), view(ub, i, 1));
+        Pipe P = pipe(pre + "gate,up " + std::to_string(i), n_);
+        wr(P, requant(P, proj2(P, T.gate[U(i)], n2, 0), L.rgate, nullptr), view(gb, i * n_, n_));
+        wr(P, requant(P, proj2(P, T.up[U(i)], n2, 1), L.rup, nullptr), view(ub, i * n_, n_));
         place(P);
     }
     keep("g", gb, l);
     keep("u", ub, l);
 
     stage_ = "SwiGLU";
-    const Buf hb = act(false, 4, 5, {&gb, &ub});
+    const Buf hb = act(false, 4, 5 * n_, {&gb, &ub});
     {
-        Pipe P = pipe(pre + "swiglu", 5);
+        Pipe P = pipe(pre + "swiglu", 5 * n_);
         int a = fx(P, Opcode::VxmMul, i2f(P, rd(P, gb, 0), 1), -1, L.c_tanh);
         a = fx(P, Opcode::VxmAdd, fx(P, Opcode::VxmTanh, a), -1, 1.0f);
         int b = vx(P, Opcode::VxmMul, rd(P, gb, 1), 1, rd(P, ub), 1, 4, 0);
@@ -508,21 +609,21 @@ void SmolCompiler::layer(int l, Vec& x) {
 
     // down: 5 input slabs = 4 ABCs, an int32 partial sum in MEM, then the fifth with the residual
     stage_ = "down";
-    const Vec x2 = act2(true, 3);
+    const Vec x2 = act2(true, 3, {}, many ? std::array<int, 2>{1 - x1[0].bank, 1 - x1[1].bank} : std::array<int, 2>{-1, -1});
     for (int s = 0; s < 2; ++s) {
-        const Buf part2 = act(true, 4, 1, {&x1[U(s)]});
+        const Buf part2 = act(true, 4, n_, {&x1[U(s)]}, many ? x1[U(s)].bank : -1);
         {
-            Pipe P = pipe(pre + "down" + std::to_string(s) + "a", 1);
+            Pipe P = pipe(pre + "down" + std::to_string(s) + "a", n_);
             int acc = -1;
             for (int i = 0; i < 4; ++i) {
-                const int y = abc(P, T.down[U(s)][U(i)], rd(P, view(hb, i, 1), i));
+                const int y = abc(P, T.down[U(s)][U(i)], rd(P, view(hb, i * n_, n_), i));
                 acc = acc < 0 ? y : vx(P, Opcode::VxmAdd, acc, 4, y, 4, 4, 0);
             }
             wr32(P, acc, part2);
             place(P);
         }
-        Pipe P = pipe(pre + "down" + std::to_string(s) + "b", 1);
-        const int acc = vx(P, Opcode::VxmAdd, rd32(P, part2), 4, abc(P, T.down[U(s)][4], rd(P, view(hb, 4, 1))), 4, 4, 0);
+        Pipe P = pipe(pre + "down" + std::to_string(s) + "b", n_);
+        const int acc = vx(P, Opcode::VxmAdd, rd32(P, part2), 4, abc(P, T.down[U(s)][4], rd(P, view(hb, 4 * n_, n_))), 4, 4, 0);
         wr(P, requant(P, acc, L.rdown, &x1[U(s)]), x2[U(s)]);
         place(P);
     }
@@ -530,18 +631,15 @@ void SmolCompiler::layer(int l, Vec& x) {
     x = x2;
 }
 
-void SmolCompiler::compile(int token) {
+void SmolCompiler::setup(int cache) {
     const int nl = static_cast<int>(snet_.layers.size());
-    C_ = snet_.ctx;
-    nT_ = C_ / kLanes + 1;
-    jl_ = C_ / kLanes;
-    last_ = C_ % kLanes;
-    if (token < 0 || token >= kVocab) throw std::runtime_error("smollm: token out of range");
-
+    for (int g = 0; g < kMemSlices; ++g)   // tiles and instruction text go above the activation regions
+        if (Floorplan::mem_index(g) < kAct)
+            for (int b = 0; b < 2; ++b) next_[U(g)][U(b)] = b * kBankWords + 1 + kConstW + 2 * reg_w_;
     // Tiles needed: 3 constant, per layer 46 weight + K and V^T per chunk + staging, 308 LM head. The 72
     // non-activation slices hold 1,836 tiles; keep a margin for the select words and the instruction text.
     const int need = 3 + nl * (46 + 2 * nT_ + 1) + kVocabP / kLanes * 2;
-    act_tiles_ = need > 1800;
+    act_tiles_ = need > (prefill_ ? 1760 : 1800);
     // constant tiles
     ones_w_ = tile(true, false, [](int, Vector& v) { v.fill(1); });
     ones_e_ = tile(false, false, [](int, Vector& v) { v.fill(1); });
@@ -557,14 +655,16 @@ void SmolCompiler::compile(int token) {
         sim_.mem(b.slices[0])[U(b.base)] = v;
         return b;
     };
-    cos_ = word(cnst(false, 1), [&](int i) { return i < kKv ? snet_.cos8[U(i % kHd)] : 0; });
-    sin_ = word(cnst(false, 1, {&cos_}), [&](int i) { return i < kKv ? snet_.sin8[U(i % kHd)] : 0; });
+    if (!prefill_) {   // decode: cos and sin of position C, the causal bias of the new token
+        cos_ = word(cnst(false, 1), [&](int i) { return i < kKv ? snet_.cos8[U(i % kHd)] : 0; });
+        sin_ = word(cnst(false, 1, {&cos_}), [&](int i) { return i < kKv ? snet_.sin8[U(i % kHd)] : 0; });
+    }
     for (int g = 0; g < 3; ++g) {
         std::vector<const Buf*> av{&cos_, &sin_};
         for (int k = 0; k < g; ++k) av.push_back(&gmask_[U(k)]);
         gmask_[U(g)] = word(cnst(false, 1, av), [g](int i) { return i / kHd == g && i < kKv ? 1 : 0; });
     }
-    bias_ = word(cnst(false, 1), [&](int i) { return jl_ * kLanes + i > C_ ? -64 : 0; });
+    if (!prefill_) bias_ = word(cnst(false, 1), [&](int i) { return jl_ * kLanes + i > C_ ? -64 : 0; });
     unit_ = cnst(true, kKv);
     for (int j = 0; j < kKv; ++j) {
         Vector v{};
@@ -595,6 +695,52 @@ void SmolCompiler::compile(int token) {
         sel_word(false, 3 * w, sel_e_);
     }
     sel_word(true, kLastRot, sel_w_);
+    if (prefill_) {   // RoPE rows per position, the causal bias rows, two int32 scratch buffers
+        std::vector<const Buf*> av;
+        for (const Buf& b : sel_w_) av.push_back(&b);
+        for (const Buf& b : sel_e_) av.push_back(&b);
+        Mat c8, s8;
+        rope_tables(npos_, &c8, &s8);
+        auto table = [&](Buf& dst, int n, const std::function<int(int, int)>& lane) {
+            dst = pool_buf(true, 1, n, av);
+            av.push_back(&dst);
+            for (int r = 0; r < n; ++r) {
+                Vector v{};
+                for (int i = 0; i < kLanes; ++i) v[U(i)] = b8(lane(r, i));
+                sim_.mem(dst.slices[0])[U(dst.base + r)] = v;
+            }
+        };
+        table(cos_tab_, npos_, [&](int t, int i) { return i < kKv ? c8[U(t * kHd + i % kHd)] : 0; });
+        table(sin_tab_, npos_, [&](int t, int i) { return i < kKv ? s8[U(t * kHd + i % kHd)] : 0; });
+        table(tri_, kLanes, [](int r, int i) { return i > r ? -64 : 0; });   // row r: keys after token r
+        for (Buf& b : scratch_) {
+            b = pool_buf(false, 4, kQHeads * n_max_, av);
+            av.push_back(&b);
+        }
+        for (auto& tb : tree_)   // West: the East tile slices hold the Select words, scratch, mxb and r2
+            for (Buf& b : tb) {
+                b = pool_buf(true, 4, kQHeads * n_max_, av);
+                av.push_back(&b);
+            }
+        for (Buf* b : {&mxb_, &r2_}) {
+            *b = pool_buf(false, 4, kQHeads * n_max_, av);
+            av.push_back(b);
+        }
+        // a round's four Select words in four slices of their own (none of the tree buffers')
+        sel_p_.reserve(4 * kRotP.size());
+        for (int w : kRotP) {
+            std::vector<const Buf*> a2 = av;
+            for (int k = 1; k <= 4; ++k) {
+                const int sh = k * w % kLanes;
+                Buf b = pool_word(k <= 2, a2);
+                Vector v;
+                for (int i = 0; i < kLanes; ++i) v[U(i)] = i + sh < kLanes ? 2 : 1;
+                sim_.mem(b.slices[0])[U(b.base)] = v;
+                sel_p_.push_back(b);
+                a2.push_back(&sel_p_.back());
+            }
+        }
+    }
 
     // weights and the KV cache, layer by layer
     lt_.assign(U(nl), LayerTiles{});
@@ -640,19 +786,19 @@ void SmolCompiler::compile(int token) {
         for (int j = 0; j < nT_; ++j) {
             T.K.push_back(tile(j % 2 == 0, true, [&](int r, Vector& v) {
                 const int f = j * kLanes + r;
-                if (f < C_) for (int c = 0; c < kKv; ++c) v[U(c)] = b8(W.kc[U(f) * kKv + U(c)]);
+                if (f < cache) for (int c = 0; c < kKv; ++c) v[U(c)] = b8(W.kc[U(f) * kKv + U(c)]);
             }));
             T.Vt.push_back(tile(j % 2 == 0, true, [&](int r, Vector& v) {
                 if (r >= kKv) return;
                 for (int c = 0; c < kLanes; ++c) {
                     const int f = j * kLanes + c;
-                    if (f < C_) v[U(c)] = b8(W.vc[U(f) * kKv + U(r)]);
+                    if (f < cache) v[U(c)] = b8(W.vc[U(f) * kKv + U(r)]);
                 }
             }));
         }
         T.S = tile(false, true, [&](int r, Vector& v) {
             const int f = jl_ * kLanes + r;
-            if (f < C_) for (int c = 0; c < kKv; ++c) v[U(c)] = b8(W.vc[U(f) * kKv + U(c)]);
+            if (f < cache) for (int c = 0; c < kKv; ++c) v[U(c)] = b8(W.vc[U(f) * kKv + U(c)]);
         });
     }
     // LM head = the embedding table (tied): tile (jv, s) row r = token jv * 320 + r, input slab s
@@ -665,6 +811,20 @@ void SmolCompiler::compile(int token) {
             });
         head_.push_back(h);
     }
+
+}
+
+void SmolCompiler::compile(int token) {
+    const int nl = static_cast<int>(snet_.layers.size());
+    C_ = snet_.ctx;
+    nT_ = C_ / kLanes + 1;
+    jl_ = C_ / kLanes;
+    last_ = C_ % kLanes;
+    n_ = 1;          // one token per pipeline
+    t0_ = C_;
+    pass_ = 0;
+    if (token < 0 || token >= kVocab) throw std::runtime_error("smollm: token out of range");
+    setup(C_);
 
     // the program: embedding row (read from the LM head tiles), the layers, final norm, LM head
     region(1);
@@ -684,8 +844,13 @@ void SmolCompiler::compile(int token) {
         place(P);
     }
     keep("x0", x, -1);
-    for (int l = 0; l < nl; ++l) layer(l, x);
+    for (int l = 0; l < nl; ++l) layer(l, x, l % 2);
     region(nl % 2);
+    finish(x);
+}
+
+void SmolCompiler::finish(const Vec& x) {
+    const int nl = static_cast<int>(snet_.layers.size());
     layer_now_ = nl;
     stage_ = "final norm";
     const Vec nf = norm("final norm", x, snet_.c_norm_f, 2);
@@ -717,6 +882,275 @@ void SmolCompiler::compile(int token) {
     for (int g = 0; g < kMemSlices; ++g)
         if (Floorplan::mem_index(g) < kAct)
             for (int b = 0; b < 2; ++b) next_[U(g)][U(b)] = std::max(next_[U(g)][U(b)], ahigh_[U(g)][U(b)]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prefill
+// ---------------------------------------------------------------------------------------------
+// Attention of the pass's n_ tokens against keys 0 .. t0_ + n_ - 1: tiles j = 0 .. jl_ (the current
+// chunk last). Pipelines carry nv = 9 n_ vectors, vector h n_ + m = head h of token t0_ + m. Scores are
+// recomputed in each of three sweeps instead of being stored (9 n_ int32 words per tile):
+//   1  scores, lane-wise max across tiles (int32 scratch), the rotation tree on the last tile -> mx
+//   2  e = exp((s - mx) c_score) in 15-bit fixed point, its two int8 digits summed on the ones tiles
+//      in the same pipeline, accumulated across tiles; the last tile turns the sum into r^2 (fp32)
+//   3  p = sat8(round(f(e) r^2 128)), ABC on the V^T tile, accumulated across tiles; the last tile
+//      requantizes and masks head h to its group's lanes.
+// Key f > t of the current chunk gets kMaskBias from row t % 320 of the triangle table, so its e is 0;
+// V^T columns of tokens not written yet (stale staging rows) are multiplied by that 0.
+Buf SmolCompiler::attention_prefill(int l, const std::array<Buf, 3>& mq) {
+    const LayerW& L = snet_.layers[U(l)];
+    LayerTiles& T = lt_[U(l)];
+    const std::string pre = std::to_string(l) + ".";
+    const int nv = kQHeads * n_;
+
+    stage_ = "V^T";
+    {
+        Pipe P = pipe(pre + "V^T", kKv);
+        wr_tile(P, vx(P, Opcode::VxmConvert, abc(P, T.S, rd(P, unit_)), 4, -1, 0, 1, 0), T.Vt[U(jl_)], 0);
+        place(P);
+    }
+    auto score = [&](Pipe& P, int j, int pref) {   // the masked score (sweep 1); sweeps 2, 3 take the raw one
+        int s = abc(P, T.K[U(j)], rd_heads(P, mq, pref));
+        if (j == jl_ && pref == 0) {
+            const int bias = vx(P, Opcode::VxmMul, rd_rep(P, tri_, last_, kQHeads), 1, -1, 0, 4, llama::kMaskBias / -64);
+            s = vx(P, Opcode::VxmAdd, s, 4, bias, 4, 4, 0);
+        }
+        return s;
+    };
+    const Buf mx = act(false, 4, nv);
+    auto expo = [&](Pipe& P, int s, int j) {   // int32 e
+        const int diff = vx(P, Opcode::VxmSub, s, 4, rd32(P, j == jl_ ? mxb_ : mx), 4, 4, 0);
+        int y = fx(P, Opcode::VxmMul, i2f(P, diff, 4), -1, L.c_score);
+        y = fx(P, Opcode::VxmExp, y);
+        y = fx(P, Opcode::VxmMul, y, -1, kExpScale);
+        return vx(P, Opcode::VxmConvert, y, 4, -1, 0, 4, 0, DataType::Fp32, DataType::Int32);
+    };
+    auto prev = [&](int j) { return scratch_[U((j + 1) % 2)]; };   // tile j reads what tile j - 1 wrote
+    auto next = [&](int j) { return scratch_[U(j % 2)]; };
+
+    stage_ = "scores+max";
+    for (int j = 0; j <= jl_; ++j) {
+        Pipe P = pipe(pre + "scores " + std::to_string(j), nv);
+        const int m0 = j > 0 ? rd32(P, prev(j)) : -1;
+        const int s = score(P, j, 0);
+        const int m = m0 < 0 ? s : vx(P, Opcode::VxmMax, m0, 4, s, 4, 4, 0);
+        if (j < jl_) {
+            wr32(P, m, next(j));
+        } else {
+            for (const Buf& o : tree_[0]) wr32(P, m, o);
+        }
+        place(P);
+    }
+    max_rounds(pre, mx);
+    keep("mx", mx, l);
+
+    // e = 256 hi + lo: hi = round(e / 256) (<= 127), lo = byte 0 of e. hi takes 1 VXM cycle before its
+    // ABC and 2 after (x 256), lo 3 before (byte 0, then a max that changes nothing), so both sums meet.
+    stage_ = "softmax";
+    const Buf& r2 = r2_;
+    for (int j = 0; j <= jl_; ++j) {
+        Pipe P = pipe(pre + "sum " + std::to_string(j), nv);
+        const int e = expo(P, score(P, j, 1), j);
+        const int hi = vx(P, Opcode::VxmConvert, e, 4, -1, 0, 1, 8);
+        const int lo = vx(P, Opcode::VxmMax, vx(P, Opcode::VxmMul, e, 4, -1, 0, 1, 1), 1, -1, 0, 1, -128);
+        const int sh = vx(P, Opcode::VxmMul, abc(P, ones_w_, hi), 4, -1, 0, 4, 256);
+        int s = vx(P, Opcode::VxmAdd, sh, 4, abc(P, ones_e_, lo), 4, 4, 0);
+        if (j > 0) s = vx(P, Opcode::VxmAdd, s, 4, rd32(P, prev(j)), 4, 4, 0);
+        wr32(P, s, next(j));
+        place(P);
+    }
+    {   // r^2 = rsqrt(max(sum, 1))^2 in fp32 (its own pipeline: the sum pipeline has no streams left)
+        Pipe P = pipe(pre + "r2", nv);
+        int s = vx(P, Opcode::VxmMax, rd32(P, next(jl_)), 4, -1, 0, 4, 1);
+        s = fx(P, Opcode::VxmRsqrt, i2f(P, s, 4));
+        wr32(P, fx(P, Opcode::VxmMul, s, s), r2);
+        place(P);
+    }
+
+    stage_ = "A.V";
+    const Buf abuf = act(true, 3, nv, {&amask_, &mq[0], &mq[1], &mq[2]});
+    for (int j = 0; j <= jl_; ++j) {
+        Pipe P = pipe(pre + "A.V " + std::to_string(j), nv);
+        const int a0 = j > 0 ? rd32(P, prev(j)) : -1;
+        int y = fx(P, Opcode::VxmMul, i2f(P, expo(P, score(P, j, 2), j), 4), rd32(P, r2));
+        y = fx(P, Opcode::VxmMul, y, -1, 128.0f);
+        y = abc(P, T.Vt[U(j)], f2i8(P, y));
+        const int acc = a0 < 0 ? y : vx(P, Opcode::VxmAdd, a0, 4, y, 4, 4, 0);
+        if (j < jl_ || jl_ > 0) {   // with a partial sum to add, the requant does not fit in the streams left
+            wr32(P, acc, next(j));
+        } else {
+            wr(P, vx(P, Opcode::VxmMul, requant(P, acc, L.rat, nullptr), 1, rd_words(P, amask_, kQHeads), 1, 1, 0), abuf);
+        }
+        place(P);
+    }
+    if (jl_ > 0) {
+        Pipe P = pipe(pre + "A.V out", nv);
+        wr(P, vx(P, Opcode::VxmMul, requant(P, rd32(P, next(jl_)), L.rat, nullptr), 1, rd_words(P, amask_, kQHeads), 1, 1, 0), abuf);
+        place(P);
+    }
+    return abuf;
+}
+
+void SmolCompiler::compile_prefill(const std::vector<int>& tokens, int tc, int reg_w) {
+    const int nl = static_cast<int>(snet_.layers.size());
+    const int N = static_cast<int>(tokens.size());
+    if (N < 1) throw std::runtime_error("smollm: empty prompt");
+    if (tc < 1 || kLanes % tc) throw std::runtime_error("smollm: the chunk must divide 320");
+    for (int t : tokens)
+        if (t < 0 || t >= kVocab) throw std::runtime_error("smollm: token out of range");
+    prefill_ = true;
+    npos_ = N;
+    n_max_ = std::min(tc, N);
+    C_ = 0;
+    nT_ = (N - 1) / kLanes + 1;
+    jl_ = last_ = 0;
+    n_ = n_max_;
+    // activation region: the attention's 9 n_-word buffers dominate; measured peak 19 tc words per bank
+    // (LPU_TILEDBG, tc = 8 .. 80), plus a margin
+    reg_w_ = reg_w > 0 ? reg_w : 19 * n_max_ + 32;
+    if (1 + kConstW + 2 * reg_w_ > kBankWords)
+        throw std::runtime_error("smollm: two activation regions of " + std::to_string(reg_w_) + " words do not fit in a bank (try a smaller chunk)");
+    setup(0);
+
+    const int passes = (N + tc - 1) / tc;
+    Vec x;
+    for (int p = 0; p < passes; ++p) {
+        t0_ = p * tc;
+        n_ = std::min(tc, N - t0_);
+        pass_ = p;
+        jl_ = t0_ / kLanes;
+        last_ = t0_ % kLanes;
+        // embedding rows from the LM head tiles: one read per token into one edge
+        region((p * nl + 1) % 2);
+        layer_now_ = -1;
+        stage_ = "embed";
+        // The reads of one edge come from many slices of the tile's side, so the edge is written on the
+        // other side (all its consumers on one side of all its producers, at hops that line up): slab 1's
+        // tiles are East, x is West; slab 0's tiles are West, so slab 0 goes through one East word first.
+        x = act2(true, 3);
+        const Buf tmp = act(false, 1, n_);
+        for (int s = 0; s < 2; ++s) {
+            Pipe P = pipe("embed " + std::to_string(s), n_);
+            const int e = P.p.add_edge(1);
+            for (int m = 0; m < n_; ++m) {
+                const int tok = tokens[U(t0_ + m)], r = tok % kLanes;
+                const Tile& t = head_[U(tok / kLanes)][U(s)];
+                P.p.produce(P.p.add_op(mem_read(t.slices[U(r % 16)], t.at(r % 16) + r / 16, 1, m)), e, 0, 1);
+            }
+            wr(P, e, s == 0 ? tmp : x[U(s)]);
+            place(P);
+        }
+        {
+            Pipe P = pipe("embed copy", n_);
+            wr(P, rd(P, tmp), x[0]);
+            place(P);
+        }
+        keep("x0", x, -1);
+        for (int l = 0; l < nl; ++l) layer(l, x, (p * nl + l) % 2);
+    }
+    // the last token: final norm and LM head, as in decode
+    region((passes * nl) % 2);
+    const Vec xl = {view(x[0], n_ - 1, 1), view(x[1], n_ - 1, 1)};
+    t0_ = N - 1;
+    n_ = 1;
+    finish(xl);
+}
+
+std::string SmolCompiler::compare_prefill(const PrefillGolden& G, Simulator& s, int* checked) const {
+    std::string bad;
+    *checked = 0;
+    const int nl = static_cast<int>(snet_.layers.size()), N = npos_;
+    int last_pass = 0;
+    for (const Kept& k : kept_) last_pass = std::max(last_pass, k.pass);
+    auto i8 = [&](int g, int a, int i) { return static_cast<int>(static_cast<std::int8_t>(s.mem(g)[U(a)][U(i)])); };
+    auto report = [&](const std::string& name, std::size_t diff) {
+        ++*checked;
+        if (diff) bad += name + " (" + std::to_string(diff) + ") ";
+    };
+    for (const Kept& k : kept_) {
+        // with reuse, only the last pass's last layer (and the final norm) still hold their data
+        if (reuse_ && !(k.name == "nf" || (k.pass == last_pass && k.layer == nl - 1))) continue;
+        const PrefillLayer* T = k.layer >= 0 && k.layer < nl ? &G.layers[U(k.layer)] : nullptr;
+        if (T && T->n1.empty()) continue;   // trace not kept for this layer
+        const int t0 = k.t0, n = k.n, off = k.off;
+        std::function<int(int, int)> want;   // (word, lane)
+        const std::string& nm = k.name;
+        auto row640 = [&](const Mat& M) { return [&M, t0, off](int w, int i) { return M[U((t0 + w) * kDp + off * kLanes + i)]; }; };
+        if (nm == "x0") want = row640(G.x0);
+        else if (nm == "nf") want = [&](int, int i) { return G.nf[U(off * kLanes + i)]; };
+        else if (nm == "n1") want = row640(T->n1);
+        else if (nm == "x1") want = row640(T->x1);
+        else if (nm == "n2") want = row640(T->n2);
+        else if (nm == "x2") want = row640(T->x2);
+        else if (nm == "g" || nm == "u" || nm == "h") {
+            const Mat& M = nm == "g" ? T->g : nm == "u" ? T->u : T->h;
+            want = [&M, t0, n](int w, int i) { return M[U((t0 + w % n) * kFfp + (w / n) * kLanes + i)]; };
+        } else if (nm == "q8") {
+            want = [=](int w, int i) { return i < kKv ? T->q8[U((t0 + w % n) * kDm + (kGroup * (i / kHd) + w / n) * kHd + i % kHd)] : 0; };
+        } else if (nm == "k8") {
+            want = [=](int w, int i) { return i < kKv ? T->k8[U((t0 + w) * kKv + i)] : 0; };
+        } else if (nm == "mq") {   // off = 3 g
+            want = [=](int w, int i) {
+                const int h = off + w / n;
+                return i < kKv && i / kHd == h / kGroup ? T->q[U((t0 + w % n) * kDm + h * kHd + i % kHd)] : 0;
+            };
+        } else if (nm == "a") {
+            want = [=](int w, int i) {
+                const int h = w / n;
+                return i < kKv && i / kHd == h / kGroup ? T->at[U((t0 + w % n) * kDm + h * kHd + i % kHd)] : 0;
+            };
+        } else if (nm == "o") {
+            want = [=](int w, int i) { return i < kKv ? T->at[U((t0 + w % n) * kDm + (kGroup * (i / kHd) + w / n) * kHd + i % kHd)] : 0; };
+        } else if (nm == "mx") {   // int32, byte plane b in slice b
+            std::size_t diff = 0;
+            for (int w = 0; w < k.b.n; ++w)
+                for (int i = 0; i < kLanes; ++i) {
+                    std::uint32_t u = 0;
+                    for (int b = 0; b < 4; ++b) u |= static_cast<std::uint32_t>(s.mem(k.b.slices[U(b)])[U(k.b.base + w)][U(i)]) << (8 * b);
+                    diff += static_cast<std::int32_t>(u) != T->smax[U((t0 + w % n) * kQHeads + w / n)];
+                }
+            report(std::to_string(k.layer) + ".mx", diff);
+            continue;
+        } else continue;
+        std::size_t diff = 0;
+        for (int g : k.b.slices)
+            for (int w = 0; w < k.b.n; ++w)
+                for (int i = 0; i < kLanes; ++i) diff += i8(g, k.b.base + w, i) != want(w, i);
+        report((k.layer >= 0 && k.layer < nl ? std::to_string(k.layer) + "." : "") + nm + (off ? "@" + std::to_string(off) : "") + " t" +
+                   std::to_string(t0),
+               diff);
+    }
+    // the KV cache the program wrote: K rows (zero past the prompt), V^T rows of the prompt's columns
+    for (int l = 0; l < nl; ++l) {
+        const PrefillLayer& T = G.layers[U(l)];
+        const LayerTiles& L = lt_[U(l)];
+        auto row = [&](const Tile& t, int f, int i) { return i8(t.slices[U(f % 16)], t.at(f % 16) + f / 16, i); };
+        std::size_t dk = 0, dv = 0;
+        for (int j = 0; j < nT_; ++j)
+            for (int r = 0; r < kLanes; ++r) {
+                const int f = j * kLanes + r;
+                for (int i = 0; i < kLanes; ++i) {
+                    dk += row(L.K[U(j)], r, i) != (f < N && i < kKv ? T.k[U(f * kKv + i)] : 0);
+                    if (f < N) dv += row(L.Vt[U(j)], i, r) != (i < kKv ? T.v[U(f * kKv + i)] : 0);
+                }
+            }
+        report(std::to_string(l) + ".K", dk);
+        report(std::to_string(l) + ".Vt", dv);
+    }
+    return bad;
+}
+
+std::size_t SmolCompiler::wrong_logits(const std::vector<std::int32_t>& want, Simulator& s) const {
+    std::size_t wrong = 0;
+    for (std::size_t jv = 0; jv < logit_buf_.size(); ++jv) {
+        const Buf& b = logit_buf_[jv];
+        for (int i = 0; i < kLanes; ++i) {
+            std::uint32_t u = 0;
+            for (int k = 0; k < 4; ++k) u |= static_cast<std::uint32_t>(s.mem(b.slices[U(k)])[U(b.base)][U(i)]) << (8 * k);
+            wrong += static_cast<std::int32_t>(u) != want[jv * kLanes + U(i)];
+        }
+    }
+    return wrong;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -794,18 +1228,7 @@ std::string SmolCompiler::compare(const Golden& G, Simulator& s, int* checked) c
     return bad;
 }
 
-std::size_t SmolCompiler::wrong_logits(const Golden& G, Simulator& s) const {
-    std::size_t wrong = 0;
-    for (std::size_t jv = 0; jv < logit_buf_.size(); ++jv) {
-        const Buf& b = logit_buf_[jv];
-        for (int i = 0; i < kLanes; ++i) {
-            std::uint32_t u = 0;
-            for (int k = 0; k < 4; ++k) u |= static_cast<std::uint32_t>(s.mem(b.slices[U(k)])[U(b.base)][U(i)]) << (8 * k);
-            wrong += static_cast<std::int32_t>(u) != G.logits[jv * kLanes + U(i)];
-        }
-    }
-    return wrong;
-}
+std::size_t SmolCompiler::wrong_logits(const Golden& G, Simulator& s) const { return wrong_logits(G.logits, s); }
 
 }  // namespace smol
 }  // namespace lpu

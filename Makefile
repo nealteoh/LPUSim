@@ -22,6 +22,10 @@ test: build
 	cd src && "$(B)/tests" && "$(B)/tests_layers" && "$(B)/llama"
 	@cd src && out=$$("$(B)/smollm" --layers 2 --ctx 700 --no-reuse) || { printf '%s\n' "$$out" | tail -5; exit 1; }; \
 	  printf 'smollm (2 layers, context 700, every intermediate checked): '; printf '%s\n' "$$out" | tail -1
+	@cd src && out=$$("$(B)/smollm" --layers 1 --prefill 128 --no-reuse) || { printf '%s\n' "$$out" | tail -5; exit 1; }; \
+	  printf 'smollm prefill (1 layer, 128 tokens in 2 passes, every intermediate checked): '; printf '%s\n' "$$out" | tail -1
+	@cd src && out=$$("$(B)/smollm" --layers 2 --prefill 400) || { printf '%s\n' "$$out" | tail -5; exit 1; }; \
+	  printf 'smollm prefill (2 layers, 400 tokens over 2 KV chunks): '; printf '%s\n' "$$out" | tail -1
 
 # Just the three ResNets (about 15 s): results/resnet{50,101,152}_summary.json and CSVs, plus a
 # one-line summary each. ResNet-101/152 do not fit on-chip, so they run with --alias-weights
@@ -73,7 +77,9 @@ memmap: build
 	"$(PY)" -I scripts/smollm_memmap.py --bin "$(B)/llama"
 
 # SmolLM-135M: one decode token as one program (30 layers, bit-exact), against the context, up to the
-# largest that fits. Writes results/smollm_decode.csv and results/smollm_ops_c{63,2047}.csv (about 10 s).
+# largest that fits; and prefill (TTFT) of prompts up to the largest that fits. Writes
+# results/smollm_decode.csv, results/smollm_ops_c{63,2047}.csv, results/smollm_prefill.csv and
+# results/smollm_ops_prefill640.csv (about a minute).
 smollm: build
 	"$(PY)" -I scripts/smollm_runs.py --bin "$(B)/smollm"
 

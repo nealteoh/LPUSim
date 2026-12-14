@@ -243,5 +243,161 @@ Golden golden(Net& N, int token, bool calib) {
     return G;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Prefill: the same arithmetic over N tokens, causal, from an empty cache
+// ---------------------------------------------------------------------------------------------
+namespace {
+// y [n][out] = x [n][in] W^T
+std::vector<I64> matmul(const Mat& x, int n, int in, const Mat& W, int out) {
+    std::vector<I64> y(U(n) * U(out), 0);
+    for (int t = 0; t < n; ++t) {
+        const std::int8_t* xr = &x[U(t) * U(in)];
+        for (int o = 0; o < out; ++o) {
+            const std::int8_t* w = &W[U(o) * U(in)];
+            std::int32_t s = 0;
+            for (int i = 0; i < in; ++i) s += w[i] * xr[i];
+            y[U(t) * U(out) + U(o)] = s;
+        }
+    }
+    return y;
+}
+// rows of [n][640]; the constant is calibrated on the 576 real lanes of all rows
+Mat rmsnorm_rows(const Mat& x, int n, float* c, bool calib, float* scale) {
+    std::vector<float> v(x.size()), real;
+    for (int t = 0; t < n; ++t) {
+        std::int32_t s = 0;
+        for (int i = 0; i < kDp; ++i) s += x[U(t * kDp + i)] * x[U(t * kDp + i)];
+        const float r = 1.0f / std::sqrt(static_cast<float>(std::max(s, 1)));
+        for (int i = 0; i < kDp; ++i) {
+            v[U(t * kDp + i)] = static_cast<float>(x[U(t * kDp + i)]) * r;
+            if (i < kDm) real.push_back(v[U(t * kDp + i)]);
+        }
+    }
+    if (calib) *c = 120.0f / p999(real);
+    *scale = std::sqrt(static_cast<float>(kDm)) / *c;
+    Mat y(x.size());
+    for (std::size_t i = 0; i < v.size(); ++i) y[i] = f2i8(v[i] * *c);
+    return y;
+}
+Mat rope_rows(const PrefillGolden& G, const Mat& q, int n, int w) {
+    const Mat rq = rot_half(q);
+    Mat y(q.size());
+    for (int t = 0; t < n; ++t)
+        for (int i = 0; i < w; ++i) {
+            const std::size_t a = U(t * w + i);
+            y[a] = sat8((q[a] * G.cos8[U(t * kHd + i % kHd)] + rq[a] * G.sin8[U(t * kHd + i % kHd)] + 64) >> 7);
+        }
+    return y;
+}
+}  // namespace
+
+void rope_tables(int n, Mat* cos8, Mat* sin8) {
+    cos8->assign(U(n) * kHd, 0);
+    sin8->assign(U(n) * kHd, 0);
+    for (int t = 0; t < n; ++t)
+        for (int d = 0; d < kHd; ++d) {
+            const double th = t * std::pow(10000.0, -(d % (kHd / 2)) / double(kHd / 2));
+            (*cos8)[U(t * kHd + d)] = static_cast<std::int8_t>(std::lround(127 * std::cos(th)));
+            (*sin8)[U(t * kHd + d)] = static_cast<std::int8_t>(std::lround(127 * std::sin(th)));
+        }
+}
+
+PrefillGolden golden_prefill(Net& N, const std::vector<int>& tok, bool calib, int keep_from) {
+    PrefillGolden G;
+    const int n = static_cast<int>(tok.size());
+    rope_tables(n, &G.cos8, &G.sin8);
+    Mat x(U(n) * kDp, 0);
+    for (int t = 0; t < n; ++t) {
+        if (tok[U(t)] < 0 || tok[U(t)] >= kVocab) throw std::runtime_error("smollm: token out of range");
+        for (int i = 0; i < kDm; ++i) x[U(t * kDp + i)] = N.embed[U(tok[U(t)]) * kDp + U(i)];
+    }
+    G.x0 = x;
+    float sx = N.s_embed;
+    for (std::size_t l = 0; l < N.layers.size(); ++l) {
+        LayerW& L = N.layers[l];
+        PrefillLayer T;
+        float sn;
+        const Mat n1 = rmsnorm_rows(x, n, &L.c_norm1, calib, &sn);
+        const auto aq = matmul(n1, n, kDp, L.wq, kDm), ak = matmul(n1, n, kDp, L.wk, kKv), av = matmul(n1, n, kDp, L.wv, kKv);
+        float sq8 = 1, sk8 = 1, sv8 = 1, sat = 1, snew = 1;
+        if (calib) {
+            sq8 = calibrate(&L.rq, aq, sn * L.sq, nullptr, 0);
+            sk8 = calibrate(&L.rk, ak, sn * L.sk, nullptr, 0);
+            sv8 = calibrate(&L.rv, av, sn * L.sv, nullptr, 0);
+            L.c_score = sq8 * sk8 * (128.0f / 127.0f) * (128.0f / 127.0f) / std::sqrt(static_cast<float>(kHd));
+        }
+        const Mat q8 = apply(L.rq, aq, nullptr), k8 = apply(L.rk, ak, nullptr);
+        T.v = apply(L.rv, av, nullptr);
+        const Mat q = rope_rows(G, q8, n, kDm);
+        T.k = rope_rows(G, k8, n, kKv);
+        std::vector<I64> acc(U(n) * kDm, 0);
+        std::vector<std::int32_t> smax(U(n) * kQHeads), s(U(n)), e(U(n));
+        for (int t = 0; t < n; ++t)
+            for (int h = 0; h < kQHeads; ++h) {
+                const int g = h / kGroup;
+                std::int32_t mx = INT32_MIN, sum = 0;
+                for (int f = 0; f <= t; ++f) {
+                    s[U(f)] = 0;
+                    for (int d = 0; d < kHd; ++d) s[U(f)] += q[U(t * kDm + h * kHd + d)] * T.k[U(f * kKv + g * kHd + d)];
+                    mx = std::max(mx, s[U(f)]);
+                }
+                smax[U(t * kQHeads + h)] = mx;
+                for (int f = 0; f <= t; ++f) {
+                    e[U(f)] = static_cast<std::int32_t>(std::nearbyint(std::exp(static_cast<float>(s[U(f)] - mx) * L.c_score) * kExpScale));
+                    if ((e[U(f)] + 128) >> 8 > 127) throw std::runtime_error("softmax fixed point overflow");
+                    sum += e[U(f)];
+                }
+                const float r = 1.0f / std::sqrt(static_cast<float>(std::max(sum, 1)));
+                for (int f = 0; f <= t; ++f) {
+                    const int p = f2i8((static_cast<float>(e[U(f)]) * (r * r)) * 128.0f);
+                    for (int d = 0; d < kHd; ++d) acc[U(t * kDm + h * kHd + d)] += p * T.v[U(f * kKv + g * kHd + d)];
+                }
+            }
+        if (calib) sat = calibrate(&L.rat, acc, sv8 / 128.0f, nullptr, 0);
+        const Mat at = apply(L.rat, acc, nullptr);
+        const auto ao = matmul(at, n, kDm, L.wo, kDp);
+        if (calib) snew = calibrate(&L.ro, ao, sat * L.so, &x, sx);
+        const Mat x1 = apply(L.ro, ao, &x);
+        if (calib) sx = snew;
+        const Mat n2 = rmsnorm_rows(x1, n, &L.c_norm2, calib, &sn);
+        const auto ag = matmul(n2, n, kDp, L.gate, kFfp), au = matmul(n2, n, kDp, L.up, kFfp);
+        float sg = 1, su = 1, sh = 1;
+        if (calib) {
+            sg = calibrate(&L.rgate, ag, sn * L.sgate, nullptr, 0);
+            su = calibrate(&L.rup, au, sn * L.sup, nullptr, 0);
+        }
+        const Mat gg = apply(L.rgate, ag, nullptr), uu = apply(L.rup, au, nullptr);
+        if (calib) {
+            L.c_tanh = sg * 0.5f;
+            std::vector<float> r(gg.size());
+            for (std::size_t i = 0; i < r.size(); ++i)
+                r[i] = (std::tanh(gg[i] * L.c_tanh) + 1.0f) * 0.5f * (gg[i] * sg) * (uu[i] * su);
+            sh = p999(r) / 120.0f;
+            L.c_glu = 0.5f * sg * su / sh;
+        }
+        Mat hh(gg.size());
+        for (std::size_t i = 0; i < hh.size(); ++i) {
+            const float a = std::tanh(static_cast<float>(gg[i]) * L.c_tanh) + 1.0f;
+            const float b = static_cast<float>(int(gg[i]) * int(uu[i])) * L.c_glu;
+            hh[i] = f2i8(a * b);
+        }
+        const auto ad = matmul(hh, n, kFfp, L.down, kDp);
+        if (calib) snew = calibrate(&L.rdown, ad, sh * L.sdown, &x1, sx);
+        const Mat x2 = apply(L.rdown, ad, &x1);
+        if (calib) sx = snew;
+        if (static_cast<int>(l) >= keep_from) {
+            T.n1 = n1; T.q8 = q8; T.k8 = k8; T.q = q; T.at = at; T.x1 = x1; T.n2 = n2; T.g = gg; T.u = uu; T.h = hh; T.x2 = x2;
+            T.smax = smax;
+        }
+        x = x2;
+        G.layers.push_back(std::move(T));
+    }
+    float sn;
+    const Mat nf = rmsnorm_rows(x, n, &N.c_norm_f, calib, &sn);
+    G.nf.assign(nf.end() - kDp, nf.end());
+    for (I64 v : matvec(N.embed, kVocabP, kDp, G.nf)) G.logits.push_back(static_cast<std::int32_t>(v));
+    return G;
+}
+
 }  // namespace smol
 }  // namespace lpu

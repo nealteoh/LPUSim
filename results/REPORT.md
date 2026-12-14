@@ -330,4 +330,21 @@ Per operator at C = 2,047, summed over the 30 layers (`results/smollm_ops_c2047.
 
 The largest operator is scores+max (21%). Its depth comes from the softmax maximum: a rotation tree over 320 lanes on the SXMs, five round trips per layer. V^T costs 192 ABCs per layer per token, because the new token's V entries land in one lane of every V^T row, so the rows are rebuilt from a token-major staging tile.
 
-Not modeled: the argmax on the logits, the host round trip, and real SmolLM weights. Prefill (TTFT) is the next step.
+### Prefill (TTFT, `results/smollm_prefill.csv`)
+
+The prompt runs as one program too: N tokens from an empty KV cache, in passes of tc tokens (tc divides 320). Each pass runs all 30 layers on its tc tokens, with every pipeline carrying tc tokens at once, and writes their K rows and V^T columns into the cache. The next pass attends to them under a causal mask. TTFT is the cycle the last token's logits are written. Every run is bit-exact against the golden prefill model, including the whole KV cache it leaves behind, with 0 violations.
+
+| prompt N | tokens per pass | passes | TTFT (cycles) | us @ 1 GHz | prompt tokens/s @ 1 GHz | KV (MB) | activations (MB) | text (MB) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 40 | 2 | 355,286 | 355.3 | 180,137 | 9.2 | 18.19 | 1.54 |
+| 128 | 40 | 4 | 707,735 | 707.7 | 180,859 | 9.2 | 18.19 | 3.12 |
+| 320 | 40 | 8 | 1,593,995 | 1,594.0 | 200,753 | 9.2 | 18.19 | 6.40 |
+| 320 | 64 | 5 | 1,355,190 | 1,355.2 | 236,129 | 9.2 | 27.53 | 4.05 |
+| 640 | 32 | 20 | 3,958,459 | 3,958.5 | 161,679 | 15.4 | 15.07 | 16.25 |
+| 640 | 40 | 16 | 3,604,995 | 3,605.0 | 177,531 | 15.4 | 18.19 | 13.36 |
+
+* The largest prompt that fits is 640 tokens (TTFT 3,604,995 cycles = 3.60 ms with 40 tokens per pass); 720 does not. What runs out is MEM for instruction text: the program has no loops, so every pass carries its own copy of all 30 layers' instructions (13.36 MB at 640 tokens). Larger passes need less text but a larger activation area (about 19 x tc words per bank and region), so tc = 40 fits where 64 does not.
+* The time is not the matrix work. The softmax maximum over a K tile's 320 lanes runs on the SXMs as four pipelines of 9 x tc vectors per layer and pass (rotations by w, 2w, 3w, 4w for w = 1, 5, 25, 125), so scores+max is the largest operator. The scores are computed three times, for the maximum, the sum and A.V, because storing them would cost 9 x tc int32 words per K tile.
+* Largest operators at N = 640 (`results/smollm_ops_prefill640.csv`): scores+max 36%, softmax 16%, A.V 13%.
+
+Not modeled: the argmax on the logits, the host round trip, and real SmolLM weights.

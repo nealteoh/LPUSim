@@ -63,7 +63,8 @@ fp32 nonlinearities, every rounding defined. Two things are new:
 3. Bit-exact at 1 layer and C = 63, then 30 layers, then C up to the memory limit. Done
    (13 Dec 2026): bit-exact with 0 violations at every context up to C = 2,239.
 4. Report cycles per token, tokens/s and the per-operator breakdown in REPORT.md. Done.
-5. Prefill (TTFT) as a second program. Next.
+5. Prefill (TTFT) as a second program. Done (13 Dec 2026): bit-exact with 0 violations up to a
+   640-token prompt; ARCHITECTURE.md section 10 has the mapping.
 
 ## Results (13 Dec 2026, `results/smollm_decode.csv`)
 
@@ -77,6 +78,16 @@ fp32 nonlinearities, every rounding defined. Two things are new:
 * The softmax maximum (SXM rotation tree) is the largest operator, about a fifth of the token.
   Weight streaming is only about 1.9 TB/s, so a decode token is latency-bound, not
   bandwidth-bound.
+
+## Prefill results (13 Dec 2026, `results/smollm_prefill.csv`)
+
+* TTFT: 355,286 cycles for 64 tokens, 1,593,995 for 320 (1,355,190 with 64 tokens per pass),
+  3,604,995 for 640 (3.6 ms at 1 GHz, about 178k prompt tokens/s), with 40 tokens per pass.
+* Largest prompt: 640 tokens; 720 does not fit. Instruction text runs out first: every pass has its
+  own copy of the 30 layers' instructions (13.4 MB at 640 tokens). Bigger passes need less text but
+  a bigger activation area (about 19 tc words per bank and region): tc = 64 fits 320 tokens, not 480.
+* scores+max is 36% at 640 tokens: the SXM max takes four pipelines of 9 tc vectors per layer and
+  pass. Next speedups: a cheaper max, and fewer score recomputations.
 
 ## Later
 

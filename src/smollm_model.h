@@ -66,10 +66,29 @@ struct Golden {
     std::vector<std::int32_t> logits;   // [49280]
 };
 
+// Prefill of tokens [0, N) from an empty cache (the prompt): [N][cols] row-major. Layers whose trace is not
+// kept have only k and v (the KV cache the chip writes); logits are the last token's.
+struct PrefillLayer {
+    Mat k, v;                                  // [N][192]: k' after RoPE, v
+    Mat n1, q8, k8, q, at, x1, n2, g, u, h, x2;  // kept layers only
+    std::vector<std::int32_t> smax;            // [N][9], kept layers only
+};
+struct PrefillGolden {
+    std::vector<PrefillLayer> layers;
+    Mat x0;                                    // [N][640]
+    Mat nf;                                    // [640], last token
+    std::vector<std::int32_t> logits;          // [49280], last token
+    Mat cos8, sin8;                            // [N][64]: RoPE per position
+};
+
 // Random weights (seed), a random KV cache of ctx tokens per layer.
 Net build(int layers, int ctx, unsigned seed);
 // One decode token; calibrate = true first picks every scale constant from this input.
 Golden golden(Net& net, int token, bool calibrate);
+// RoPE tables [n][64] for positions 0 .. n - 1 (int8, 127 cos / sin).
+void rope_tables(int n, Mat* cos8, Mat* sin8);
+// Prefill of the prompt; calibrate as above. Layers >= keep_from_layer keep their whole trace.
+PrefillGolden golden_prefill(Net& net, const std::vector<int>& tokens, bool calibrate, int keep_from_layer);
 
 }  // namespace smol
 }  // namespace lpu

@@ -225,7 +225,7 @@ The golden model defines every rounding; the run must match all intermediates an
   in prefill, so each pass is checked against the same rows of the prefill golden model. Not
   implemented for `--softmax mxm`, whose max tree spans all 64 queries.
 
-## 10. SmolLM-135M decode (`smollm_model.*`, `smollm.*`, `main_smollm.cpp`) [Ours]
+## 10. SmolLM-135M decode and prefill (`smollm_model.*`, `smollm.*`, `main_smollm.cpp`) [Ours]
 
 `planning/smollm-plan.md` has the whole mapping. `SmolCompiler` derives from `LlamaCompiler` and
 reuses its pipeline builders (`rd`, `vx`, `abc`, `requant`, `wr_tile`, ...); the golden model is
@@ -242,3 +242,22 @@ written in the standard head layout and knows nothing of the mapping.
   to the VXM); tiles get a base address per slice (`Tile::bases`), so no slice wastes words.
 * Checked: every intermediate still in MEM after the run (all of them with `--no-reuse`), the new K
   row, V row and V^T tile of every layer, and all 49,280 logits. `--break` must end in MISMATCH.
+
+Prefill (`compile_prefill`, `smollm --prefill N --chunk tc`): the prompt from an empty cache, in passes
+of tc tokens (tc divides 320, so a pass stays inside one KV chunk); every pipeline carries tc tokens.
+* Per pass: embedding rows (one read per token into one edge), the 30 layers, K rows and staging rows
+  of all tc tokens, the current chunk's V^T rebuilt once. After the last pass, the last token's final
+  norm and LM head, as in decode.
+* Attention, vector h tc + m = head h of token t0 + m, three sweeps over the K tiles (scores are
+  recomputed, not stored): max (lane-wise VXM max across tiles, then four SXM pipelines rotating by
+  w, 2w, 3w, 4w for w = 1, 5, 25, 125: a rigid pipeline of 9 tc vectors cannot use a shifter twice);
+  exp and its two-digit sum on the ones tiles in the same pipeline, then r^2; p and A.V. Keys after a
+  token in the current chunk get kMaskBias from a 320-row triangle table, folded into the max
+  (m - bias), so the later sweeps need no mask. Running values go through int32 scratch buffers in
+  tile slices.
+* A pipeline that reads one buffer while it writes another on the same slices for tc cycles needs them
+  in different banks (x / x1 / x2 are forced to opposite banks), and KV tiles stay out of the
+  activation slices. A program of millions of cycles can leave an IQ idle for more than 2 x 65535
+  cycles; the Ifetch planner then budgets the extra NOPs (`IfetchOptions::fetch_reserve`).
+* Checked: the whole KV cache (K rows, V^T columns of the prompt), the last pass's intermediates (all
+  passes' with `--no-reuse`), and all 49,280 logits of the last token.

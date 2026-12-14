@@ -33,6 +33,12 @@ class SmolCompiler : public llama::LlamaCompiler {
 public:
     SmolCompiler(const Net& net, sim::Simulator& loader, sched::Scheduler& sch, const sim::Floorplan& fp, bool reuse = true);
     void compile(int token);
+    // Prefill (TTFT): the prompt in passes of tc tokens (tc divides 320), all in one program; the last
+    // token's logits at the end. The KV cache starts empty and holds the whole prompt afterwards.
+    // reg_w > 0 overrides the activation region size (words per bank).
+    void compile_prefill(const std::vector<int>& tokens, int tc, int reg_w = 0);
+    std::string compare_prefill(const PrefillGolden& gold, sim::Simulator& s, int* checked) const;
+    std::size_t wrong_logits(const std::vector<std::int32_t>& want, sim::Simulator& s) const;
 
     // Everything that is still in MEM after the run (with reuse, activations of the last layer only).
     std::string compare(const Golden& gold, sim::Simulator& s, int* checked) const;
@@ -41,12 +47,12 @@ public:
     int tiles_used = 0;              // 320 x 320 tiles allocated (weights, KV, constants)
     std::int64_t logits_end = 0;     // cycle the last logit word is written
     // MEM words set aside for activations (two regions) and small constants, in the 16 activation slices
-    static std::uint64_t act_area_words() { return 2ull * kAct * 2 * (kConstW + 2 * kRegW); }   // 2 sides x 8 slices x 2 banks
+    std::uint64_t act_area_words() const { return 2ull * kAct * 2 * (kConstW + 2 * reg_w_); }   // 2 sides x 8 slices x 2 banks
 
 private:
     static constexpr int kAct = 8;            // activation slices per hemisphere (indices 0 .. 7)
     static constexpr int kConstW = 192;       // words per bank for constants (the unit vectors take 192)
-    static constexpr int kRegW = 128;         // words per bank per activation region (77 used at C = 1919)
+    int reg_w_ = 128;                         // words per bank per activation region (decode: 77 used at C = 1919)
 
     struct LayerTiles {
         std::array<std::array<Tile, 2>, 3> q;      // [j][input slab]
@@ -57,24 +63,32 @@ private:
         std::vector<Tile> K, Vt;                   // per 320-token chunk
         Tile S;                                    // staging: row f % 320 = v_f of the current chunk
     };
-    struct Kept { std::string name; Buf b; int layer, off; };   // off = the golden word of the buffer's word 0
+    struct Kept { std::string name; Buf b; int layer, off, t0, n, pass; };   // off: decode = golden word of word 0; prefill = slab or group
 
     // memory
-    Buf act(bool west, int copies, int n, const std::vector<const Buf*>& avoid = {});
+    Buf act(bool west, int copies, int n, const std::vector<const Buf*>& avoid = {}, int bank = -1);
     Buf cnst(bool west, int n, const std::vector<const Buf*>& avoid = {});        // activation slices, constant area
     Buf pool_word(bool west, const std::vector<const Buf*>& avoid);               // one word in a tile slice
     Tile tile(bool west, bool runtime, const std::function<void(int, Vector&)>& row);
     void region(int r);
     static Buf view(const Buf& b, int off, int n) { Buf v = b; v.base += off; v.n = n; return v; }
     using Vec = std::array<Buf, 2>;   // a 640-lane vector: one buffer per slab, on disjoint slices (written in the same cycle)
-    Vec act2(bool west, int copies, const std::vector<const Buf*>& avoid = {});
+    Vec act2(bool west, int copies, const std::vector<const Buf*>& avoid = {}, std::array<int, 2> bank = {-1, -1});
 
     // pipelines
     int rotate(Pipe& P, int e, int w, bool west, int set, const Buf* sel);
     Vec norm(const std::string& name, const Vec& x, float c, int copies);
     int rd_heads(Pipe& P, const std::array<Buf, 3>& mq, int pref);   // 9 masked q words from 3 group buffers
-    void layer(int l, Vec& x);
-    void keep(const std::string& name, const Buf& b, int layer, int off = 0) { kept_.push_back({name, b, layer, off}); }
+    int rd_rep(Pipe& P, const Buf& b, int off, int reps);       // rows off .. off + n_ - 1, reps times over
+    int rd_words(Pipe& P, const Buf& b, int words);             // word w for n_ vectors in a row, w = 0 .. words-1
+    Buf pool_buf(bool west, int copies, int n, const std::vector<const Buf*>& avoid);   // in tile slices, never reused
+    int max_tree(Pipe& P, int m);                               // per-vector max over 320 lanes, in every lane
+    void max_rounds(const std::string& pre, const Buf& out);    // (also writes mxb_ = out - causal bias)    // prefill: the same over tree_[0], 4 pipelines
+    void setup(int cache);                                      // constants, weights, KV tiles, LM head
+    void layer(int l, Vec& x, int reg);
+    Buf attention_prefill(int l, const std::array<Buf, 3>& mq);
+    void finish(const Vec& x);                                  // final norm and LM head of one token
+    void keep(const std::string& name, const Buf& b, int layer, int off = 0) { kept_.push_back({name, b, layer, off, t0_, n_, pass_}); }
     void keep(const std::string& name, const Vec& v, int layer) { keep(name, v[0], layer, 0); keep(name, v[1], layer, 1); }
 
     const Net& snet_;
@@ -88,6 +102,14 @@ private:
     std::vector<std::array<Tile, 2>> head_;    // [vocab slab][input slab]
     Tile ones_w_, ones_e_, perm_;
     Buf cos_, sin_, bias_, unit_, amask_;
+    Buf cos_tab_, sin_tab_, tri_;              // prefill: RoPE per position, causal bias rows (pool slices)
+    std::array<Buf, 2> scratch_;               // prefill: int32 running max / sum / A.V partials (pool slices)
+    std::array<std::array<Buf, 2>, 2> tree_;   // prefill: max rounds' int32 input, ping-pong x 2 replicas (pool slices)
+    Buf mxb_, r2_;                             // prefill: max minus the causal bias (current chunk), r^2 (pool slices)
+    std::vector<Buf> sel_p_;                   // prefill: Select codes of the rotations by k w, w = 1, 5, 25, 125, k = 1..4
+    bool prefill_ = false;
+    int npos_ = 0;                             // prefill: prompt tokens
+    int n_max_ = 1;                            // prefill: tokens per pass (tc)
     std::array<Buf, 3> gmask_;
     std::vector<Buf> sel_w_, sel_e_;           // Select codes: West w = 1, 4, 16, 64, 64; East 2w, 3w
     std::vector<Kept> kept_;

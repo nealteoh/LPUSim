@@ -8,6 +8,10 @@ the number of earlier tokens in the KV cache, up to the largest C that fits) and
 results/smollm_ops_c<C>.csv (the per-operator breakdown summed over the 30 layers) for C = 63 and the
 largest C. The largest C is found by running: the first context of one more 320-token KV chunk must
 fail with "MEM full". Exits non-zero if any run that fits has a violation or is not bit-exact.
+
+Prefill (TTFT): results/smollm_prefill.csv, the time to the last prompt token's logits for prompts of N
+tokens from an empty KV cache, in passes of tc tokens, up to the largest N that fits (the next size must
+fail: MEM full, or no MEM left for instruction text), and results/smollm_ops_prefill<N>.csv for the largest.
 """
 import argparse
 import csv
@@ -20,6 +24,9 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONTEXTS = [63, 319, 639, 959, 1279, 1599, 1919, 2047, 2239]
 TOO_BIG = 2240   # the first context with an 8th KV chunk
+PREFILL = [(64, 40), (128, 40), (320, 40), (320, 64), (640, 32), (640, 40)]   # (prompt tokens, tokens per pass)
+PREFILL_MAX = 640
+PREFILL_TOO_BIG = (720, 40)
 
 
 def main():
@@ -32,16 +39,25 @@ def main():
     os.makedirs(a.results, exist_ok=True)
 
     def run(ctx, ops=False):
-        flags = ["--ctx", str(ctx)]
-        if ops:
-            flags += ["--csv", os.path.join(a.results, f"smollm_ops_c{ctx}.csv")]
+        if isinstance(ctx, tuple):   # prefill (N, tc)
+            flags = ["--prefill", str(ctx[0]), "--chunk", str(ctx[1])]
+            if ops:
+                flags += ["--csv", os.path.join(a.results, f"smollm_ops_prefill{ctx[0]}.csv")]
+        else:
+            flags = ["--ctx", str(ctx)]
+            if ops:
+                flags += ["--csv", os.path.join(a.results, f"smollm_ops_c{ctx}.csv")]
         p = subprocess.run([a.bin, "--latency", a.latency, *flags], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                            cwd=os.path.join(ROOT, "src"))
         return ctx, p.returncode, p.stdout
 
-    jobs = [(c, c in (63, 2047)) for c in CONTEXTS] + [(TOO_BIG, False)]
+    # the longest prefill runs first, so they overlap the rest
+    jobs = [(PREFILL_TOO_BIG, False)] + [(j, j == (PREFILL_MAX, 40)) for j in reversed(PREFILL)]
+    jobs += [(c, c in (63, 2047)) for c in CONTEXTS] + [(TOO_BIG, False)]
     with ThreadPoolExecutor(max_workers=a.jobs) as ex:
-        out = list(ex.map(lambda j: run(*j), jobs))
+        allout = list(ex.map(lambda j: run(*j), jobs))
+    out = [o for o in allout if not isinstance(o[0], tuple)]
+    pre = [o for o in allout if isinstance(o[0], tuple)]
 
     rows = []
     for ctx, rc, text in out:
@@ -66,6 +82,31 @@ def main():
     for r in rows:
         print(f"context {r[0]:>5}: {r[1]:>6} cycles per token ({r[3]} tokens/s at 1 GHz), {r[4]} tiles, KV {r[6]} MB")
     print(f"context {TOO_BIG}: does not fit (an 8th KV chunk)")
+
+    prow = []
+    for (n, tc), rc, text in pre:
+        if (n, tc) == PREFILL_TOO_BIG:
+            if "MEM full" not in text and "no MEM slice can serve instruction text" not in text:
+                sys.exit(f"error: prefill of {n} was expected not to fit:\n" + "\n".join(text.splitlines()[-4:]))
+            continue
+        m = re.search(r"TTFT: (\d+) cycles", text)
+        mem = re.search(r"MEM: (\d+) tiles; weights ([\d.]+) MB, KV ([\d.]+) MB, constants ([\d.]+) MB, activation area ([\d.]+) MB, "
+                        r"text ([\d.]+) MB \((\d+) Ifetches", text)
+        tot = re.search(r"(\d+) ABC, (\d+) instructions, (\d+) violations", text)
+        if rc != 0 or not m or not mem or not tot or "BIT-EXACT" not in text or tot.group(3) != "0":
+            sys.exit(f"error: smollm --prefill {n} --chunk {tc} failed:\n" + "\n".join(text.splitlines()[-6:]))
+        cyc = int(m.group(1))
+        prow.append([n, tc, -(-n // tc), cyc, f"{cyc / 1e3:.1f}", f"{n * 1e9 / cyc:.0f}", mem.group(1), mem.group(3), mem.group(4),
+                     mem.group(5), mem.group(6), mem.group(7), tot.group(1), tot.group(2), "bit-exact"])
+    prow.sort(key=lambda r: (r[0], r[1]))
+    with open(os.path.join(a.results, "smollm_prefill.csv"), "w", newline="") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(["prompt", "chunk", "passes", "cycles", "us_at_1GHz", "prompt_tokens_per_s", "tiles", "kv_MB", "constants_MB",
+                    "activation_area_MB", "text_MB", "ifetches", "abc", "instructions", "check"])
+        w.writerows(prow)
+    for r in prow:
+        print(f"prefill {r[0]:>4} tokens, {r[1]} per pass: TTFT {r[3]:>8} cycles ({r[5]} prompt tokens/s at 1 GHz), text {r[10]} MB")
+    print(f"prefill {PREFILL_TOO_BIG[0]} tokens: does not fit")
 
 
 if __name__ == "__main__":

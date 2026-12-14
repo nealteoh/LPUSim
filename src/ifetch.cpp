@@ -84,7 +84,7 @@ void encode(const QEntry& e, std::vector<std::uint8_t>* out) {
 
 // Bytes the previous piece carries for the next Ifetch's own entries on the fetch way: up to two
 // NOPs (a gap over 65535 cycles splits), the Ifetch and its Repeat, plus the fetch way's Sync NOP.
-constexpr std::uint32_t kFetchReserve = 11;
+constexpr std::uint32_t kFetchReserveMin = 11;   // IfetchOptions::fetch_reserve is at least this
 
 struct Group {
     std::int64_t T = INT64_MIN;        // window start: items leaving at t >= T (and < next T) belong here
@@ -219,6 +219,7 @@ Pipeline fetch_pipeline(int iq, int slice, int base, int n, std::int64_t min_iss
 Program build_program(TextAllocator& cc, sched::Scheduler& sch, Simulator& sim, const Floorplan& fp, const IfetchOptions& opt,
                       IfetchStats* st) {
     *st = IfetchStats{};
+    const std::uint32_t kFetchReserve = std::max<std::uint32_t>(kFetchReserveMin, static_cast<std::uint32_t>(opt.fetch_reserve));
     st->program_bytes.assign(kNumIQs, 0);
     Program prog = sch.emit();
 
@@ -413,6 +414,18 @@ Program build_program(TextAllocator& cc, sched::Scheduler& sch, Simulator& sim, 
         g.start = best.start;
         g.end = best.start + static_cast<std::int64_t>(best.n) * kChunksPerVec - 1;
         st->min_slack = std::min(st->min_slack, best.ub - best.start);
+        {   // kFetchReserve covers two NOPs before this Ifetch (more if fetch_reserve > 11); a longer idle gap splits into more (16-bit N)
+            const Group& pg = P.groups.back();
+            const std::int64_t prev_end = P.groups.size() > 1 ? pg.start + static_cast<std::int64_t>(pg.n - 1) * kIfetchRepeatGap + 1 : 0;
+            const std::int64_t nops = (std::max<std::int64_t>(best.start - prev_end, 0) + 65534) / 65535;
+            const std::int64_t covered = 2 + static_cast<std::int64_t>(kFetchReserve - kFetchReserveMin);
+            if (nops > covered) {
+                P.groups.back().len += static_cast<std::uint32_t>(nops - covered);
+                if (P.groups.back().len > P.groups.back().cap)
+                    throw std::runtime_error("Ifetch: no room for the NOPs of a long idle gap on " + fp.iq_name(iq) +
+                                             " (raise IfetchOptions::fetch_reserve)");
+            }
+        }
         P.groups.push_back(g);
         P.next = best.k;
         fetch_use[static_cast<std::size_t>(best.slice)]++;

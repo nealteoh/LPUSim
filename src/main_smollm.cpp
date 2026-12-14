@@ -2,6 +2,8 @@
 // compiled into one program, simulated, and compared bit for bit with the golden model
 // (smollm_model.h). Prints the cycles per token and the per-operator breakdown summed over layers.
 //   smollm [--layers N] [--ctx C] [--seed S] [--token T] [--latency csv] [--no-reuse] [--csv ops.csv] [--break]
+//   smollm --prefill N [--chunk tc] [--reg W] ...   prefill (TTFT) of an N-token prompt from an empty cache,
+//          tc tokens per pass (tc divides 320, default 64); the time to the last token's logits
 // --break changes one row of weights of the golden model after the chip's MEM image is built, so the run must
 // end in MISMATCH (a check of the check).
 // --no-reuse gives every activation its own MEM words (so every layer's intermediates can be
@@ -13,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 
 #include "ifetch.h"
 #include "smollm.h"
@@ -23,7 +26,7 @@ using namespace lpu::smol;
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    int layers = kLayers, ctx = 63, seed = 1, token = -1;
+    int layers = kLayers, ctx = 63, seed = 1, token = -1, prefill = 0, chunk = 64, reg = 0;
     bool reuse = true, brk = false;
     std::string csv = "../planning/instruction-timing-table.csv", out;
     for (int i = 1; i < argc; ++i) {
@@ -32,6 +35,9 @@ int main(int argc, char** argv) {
         else if (val("--ctx")) ctx = std::atoi(argv[++i]);
         else if (val("--seed")) seed = std::atoi(argv[++i]);
         else if (val("--token")) token = std::atoi(argv[++i]);
+        else if (val("--prefill")) prefill = std::atoi(argv[++i]);
+        else if (val("--chunk")) chunk = std::atoi(argv[++i]);
+        else if (val("--reg")) reg = std::atoi(argv[++i]);
         else if (val("--latency")) csv = argv[++i];
         else if (val("--csv")) out = argv[++i];
         else if (!std::strcmp(argv[i], "--no-reuse")) reuse = false;
@@ -43,33 +49,65 @@ int main(int argc, char** argv) {
     auto secs = [](clk::time_point a) { return std::chrono::duration<double>(clk::now() - a).count(); };
     try {
         auto t0 = clk::now();
+        if (prefill > 0) ctx = 0;
         Net net = build(layers, ctx, static_cast<unsigned>(seed));
-        Golden gold = golden(net, token, true);
-        std::printf("golden: %d layers, context %d, token %d (%.1f s)\n", layers, ctx, token, secs(t0));
+        std::vector<int> prompt;
+        for (int t = 0; t < prefill; ++t) prompt.push_back(static_cast<int>((static_cast<long long>(seed) * 7919 + t * 104729LL) % kVocab));
+        const int keep_from = reuse ? layers - 1 : 0;
+        Golden gold;
+        PrefillGolden pgold;
+        if (prefill > 0) {
+            pgold = golden_prefill(net, prompt, true, keep_from);
+            std::printf("golden: %d layers, prefill of %d tokens (%.1f s)\n", layers, prefill, secs(t0));
+        } else {
+            gold = golden(net, token, true);
+            std::printf("golden: %d layers, context %d, token %d (%.1f s)\n", layers, ctx, token, secs(t0));
+        }
         const Floorplan fp;
         LatencyTable lat;
         lat.load_csv(csv, nullptr);
-        sched::Scheduler sch(fp, lat);
-        Simulator sim(fp, lat);
-        SmolCompiler cc(net, sim, sch, fp, reuse);
-        t0 = clk::now();
-        cc.compile(token);
+        // The Ifetch planner reserves bytes for two NOPs before each refill; a prefill program runs for
+        // millions of cycles, and if an IQ idles longer than 2 x 65535 cycles the plan is redone with more.
+        std::unique_ptr<sched::Scheduler> schp;
+        std::unique_ptr<Simulator> simp;
+        std::unique_ptr<SmolCompiler> ccp;
         comp::IfetchOptions iopt;
         comp::IfetchStats ist;
-        const Program prog = comp::build_program(cc, sch, sim, fp, iopt, &ist);
+        Program prog;
+        t0 = clk::now();
+        for (;;) {
+            schp = std::make_unique<sched::Scheduler>(fp, lat);
+            simp = std::make_unique<Simulator>(fp, lat);
+            ccp = std::make_unique<SmolCompiler>(net, *simp, *schp, fp, reuse);
+            if (prefill > 0) ccp->compile_prefill(prompt, chunk, reg);
+            else ccp->compile(token);
+            try {
+                prog = comp::build_program(*ccp, *schp, *simp, fp, iopt, &ist);
+                break;
+            } catch (const std::exception& e) {
+                if (!std::strstr(e.what(), "long idle gap") || iopt.fetch_reserve >= 16) throw;
+                ++iopt.fetch_reserve;
+            }
+        }
+        sched::Scheduler& sch = *schp;
+        Simulator& sim = *simp;
+        SmolCompiler& cc = *ccp;
+        (void)sch;
+        if (iopt.fetch_reserve > 11) std::printf("Ifetch: planned again with %d reserve bytes per refill (long idle gaps)\n", iopt.fetch_reserve);
         std::printf("compiled in %.1f s\n", secs(t0));
         if (brk) {
             for (int i = 0; i < kDm; ++i)   // row 0 of layer 0's Wq: bit 4 of every weight
                 net.layers[0].wq[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(net.layers[0].wq[static_cast<std::size_t>(i)] ^ 16);
-            gold = golden(net, token, false);
+            if (prefill > 0) pgold = golden_prefill(net, prompt, false, keep_from);
+            else gold = golden(net, token, false);
         }
         t0 = clk::now();
         sim.run(prog);
         std::printf("simulated in %.1f s\n", secs(t0));
         const std::int64_t cycles = sim.last_cycle + 1 + lat.stagger;
         int checked = 0;
-        const std::string bad = cc.compare(gold, sim, &checked);
-        const std::size_t wrong = cc.wrong_logits(gold, sim);
+        const std::string bad = prefill > 0 ? cc.compare_prefill(pgold, sim, &checked) : cc.compare(gold, sim, &checked);
+        const std::size_t wrong = prefill > 0 ? cc.wrong_logits(pgold.logits, sim) : cc.wrong_logits(gold, sim);
 
         // per operator, summed over layers. adds = cycles by which the operator's stages move the end
         // of the program (stages overlap, so spans do not add up; adds do).
@@ -107,15 +145,22 @@ int main(int argc, char** argv) {
                   << a.wr << ',' << a.lw << ',' << a.n << ',' << a.depth << '\n';
             }
         }
-        std::printf("smollm %d layers, context %d: %lld cycles (logits written at cycle %lld), %llu ABC, %llu instructions, "
+        char what[96];
+        if (prefill > 0) std::snprintf(what, sizeof what, "prefill %d tokens in passes of %d", prefill, chunk);
+        else std::snprintf(what, sizeof what, "context %d", ctx);
+        std::printf("smollm %d layers, %s: %lld cycles (logits written at cycle %lld), %llu ABC, %llu instructions, "
                     "%llu violations, %llu underflows, %llu overflows\n",
-                    layers, ctx, static_cast<long long>(cycles), static_cast<long long>(cc.logits_end),
+                    layers, what, static_cast<long long>(cycles), static_cast<long long>(cc.logits_end),
                     static_cast<unsigned long long>(sim.abc_issued), static_cast<unsigned long long>(sim.issued),
                     static_cast<unsigned long long>(sim.violations), static_cast<unsigned long long>(sim.underflows),
                     static_cast<unsigned long long>(sim.overflows));
         for (std::size_t i = 0; i < sim.violation_log.size() && i < 5; ++i) std::printf("  violation: %s\n", sim.violation_log[i].c_str());
-        std::printf("decode token: %.0f cycles = %.1f us at 1 GHz, %.0f tokens/s\n", static_cast<double>(cc.logits_end),
-                    cc.logits_end / 1e3, 1e9 / static_cast<double>(cc.logits_end));
+        if (prefill > 0)
+            std::printf("TTFT: %.0f cycles = %.1f us at 1 GHz, %.0f prompt tokens/s\n", static_cast<double>(cc.logits_end),
+                        cc.logits_end / 1e3, prefill * 1e9 / static_cast<double>(cc.logits_end));
+        else
+            std::printf("decode token: %.0f cycles = %.1f us at 1 GHz, %.0f tokens/s\n", static_cast<double>(cc.logits_end),
+                        cc.logits_end / 1e3, 1e9 / static_cast<double>(cc.logits_end));
         const double mb = 320.0 / 1e6;
         std::printf("MEM: %d tiles; weights %.1f MB, KV %.1f MB, constants %.2f MB, activation area %.2f MB, text %.2f MB "
                     "(%d Ifetches, %d late)\n",

@@ -1,5 +1,37 @@
 # Rohan's work log
 
+## 2026-12-13 (night)
+
+Not committed yet. **Done: SmolLM-135M prefill (TTFT) as one program, bit-exact.** Decode numbers,
+the toy, the ResNets and the frozen validation summary are unchanged; `make test` passes.
+
+* `smollm --prefill N --chunk tc`: N prompt tokens from an empty KV cache, tc tokens per pass (tc
+  divides 320), all 30 layers per pass, then the last token's logits. Checked against a new golden
+  prefill model (`golden_prefill` in `src/smollm_model.cpp`): the whole KV cache, the last pass's
+  intermediates (every pass's with `--no-reuse`) and all logits. `--break` gives MISMATCH.
+* Numbers (`results/smollm_prefill.csv`, REPORT.md "Prefill"): TTFT **1,593,995 cycles for 320
+  tokens** (1.59 ms; 1,355,190 with 64 per pass) and **3,604,995 for 640** (3.6 ms, ~178k prompt
+  tokens/s), 40 per pass. **Largest prompt: 640 tokens**; 720 does not fit, because instruction
+  text runs out of MEM (no loops: each pass carries its own copy, 13.4 MB at 640).
+* Where the time goes at 640: scores+max 36% (the softmax max over 320 lanes now takes four SXM
+  pipelines of 9 tc vectors per layer and pass), softmax 16%, A.V 13%. Scores are recomputed in
+  three sweeps instead of stored. Speedups to try next: a cheaper max, fewer recomputes.
+* Mapping: ARCHITECTURE.md section 10 and `planning/smollm-plan.md`. Fixes needed only with tc
+  tokens per pipeline, all for correctness (none tune against the paper): x / x1 / x2 in opposite
+  banks, KV tiles out of the activation slices, embedding slab 0 through one East word.
+* Shared code touched: `src/ifetch.cpp`/`ifetch.h`. The planner budgeted two NOPs before each
+  refill; an IQ idle for more than 131,070 cycles needs more. It now counts them, and
+  `IfetchOptions::fetch_reserve` (default 11, unchanged) can be raised; `smollm` retries with a
+  larger reserve only when needed. ResNet programs are far shorter, so their cycles are identical
+  (checked with `make resnet`).
+* Files: `src/smollm.{h,cpp}` (setup / decode / prefill split, `attention_prefill`,
+  `max_rounds`, `compile_prefill`, `compare_prefill`), `src/smollm_model.{h,cpp}`
+  (`golden_prefill`, `rope_tables`), `src/main_smollm.cpp`, `scripts/smollm_runs.py` (prefill runs),
+  `scripts/report.py` (`prefill_section`), `scripts/reproduce.sh`, `Makefile` (`make test` runs two
+  prefill checks), README, ARCHITECTURE, plan, results.
+* Open: real SmolLM weights; on-chip argmax; a cheaper prefill max; longer prompts (needs loops or
+  shared instruction text across passes).
+
 ## 2026-12-13 (evening)
 
 Not committed yet. `make test` passes (it now includes a SmolLM run). The toy is unchanged
