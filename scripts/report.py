@@ -276,6 +276,71 @@ def decode_section(R, w):
         w("")
 
 
+def smollm_section(R, w):
+    """SmolLM-135M decode token as one program (scripts/smollm_runs.py, src/smollm.h)."""
+    path = os.path.join(R, "smollm_decode.csv")
+    if not os.path.exists(path):
+        return
+    dec = read_csv(path)
+    by = {int(r["context"]): r for r in dec}
+    cmax = max(by)
+    big = by[cmax]
+    lo = by[min(by)]
+    ops_path = os.path.join(R, f"smollm_ops_c{2047 if 2047 in by else cmax}.csv")
+    w("## SmolLM-135M decode token (`smollm`, `results/smollm_decode.csv`)")
+    w("")
+    w("One decode token of SmolLM-135M runs as one scheduled program: embedding row, all 30 layers and the LM "
+      "head, with every VXM and SXM step included. The shapes are the real ones: d 576, 9 query heads and 3 KV "
+      "heads of 64 (GQA), FFN 1536, vocab 49152 with the LM head tied to the embedding, all padded to 320-lane "
+      "slabs. The weights are random int8, and the KV cache of the C earlier tokens is random int8 preloaded "
+      "into MEM. Every run below is bit-exact against an independent integer golden model "
+      "(`src/smollm_model.h`) with 0 violations. `planning/smollm-plan.md` has the mapping.")
+    w("")
+    w("| context C (cached tokens) | cycles per token | us @ 1 GHz | tokens/s @ 1 GHz | tiles | KV cache (MB) |")
+    w("|---:|---:|---:|---:|---:|---:|")
+    for c in sorted(by):
+        r = by[c]
+        w(f"| {c:,} | {int(r['cycles']):,} | {float(r['us_at_1GHz']):.1f} | {int(r['tokens_per_s']):,} | {r['tiles']} | {r['kv_MB']} |")
+    w("")
+    chunks = lambda c: c // 320 + 1
+    per_chunk = (int(big["cycles"]) - int(lo["cycles"])) / (chunks(cmax) - chunks(min(by)))
+    w(f"* The largest context that fits is C = {cmax:,} ({cmax + 1:,} tokens with the new one), more than "
+      "SmolLM's own 2,048. The next token needs an 8th 320-token KV chunk, and that run stops with MEM full. At "
+      f"C = {cmax:,}, MEM holds weights {big['weights_MB']} MB (1,688 tiles with padding), KV {big['kv_MB']} MB, "
+      f"and instruction text {big['text_MB']} MB, plus a 4.6 MB area for activations and constants.")
+    w(f"* A token costs {int(lo['cycles']):,} cycles at C = {min(by)} and {int(big['cycles']):,} at C = {cmax:,}. "
+      "The cost steps up per 320-token KV chunk, not per token, because a K or V^T tile always holds 320 tokens: "
+      f"each extra chunk adds about {per_chunk:,.0f} cycles (one more K tile and V^T tile per layer, with their "
+      "score, exp and A.V pipelines). Nothing outside attention depends on the context.")
+    bw = float(big["weights_MB"]) / (int(big["cycles"]) / 1e3)   # MB per us = TB/s
+    w(f"* Each token streams all {big['weights_MB']} MB of weight tiles from MEM, which is {bw:.1f} TB/s at "
+      f"{int(big['cycles']):,} cycles per token. That is far below what MEM can deliver, so one decode token is "
+      "bound by latency: 30 layers of dependent pipelines, each moving one vector.")
+    if os.path.exists(ops_path):
+        ops = read_csv(ops_path)
+        total = sum(float(r["adds"]) for r in ops)
+        c_ops = os.path.basename(ops_path)[len("smollm_ops_c"):-4]
+        w("")
+        w(f"Per operator at C = {int(c_ops):,}, summed over the 30 layers (`results/{os.path.basename(ops_path)}`). "
+          "*adds* sums to the cycles per token; *depth* is the operator's deepest pipeline in one layer.")
+        w("")
+        w("| operator | adds (cycles) | share | ABC | VXM ops | SXM ops | tiles loaded | depth |")
+        w("|---|---:|---:|---:|---:|---:|---:|---:|")
+        for r in ops:
+            w(f"| {r['operator']} | {float(r['adds']):,.0f} | {100 * float(r['adds']) / total:.0f}% | {float(r['abc']):,.0f} | "
+              f"{float(r['vxm']):,.0f} | {float(r['sxm']):,.0f} | {float(r['lw']):,.0f} | {r['depth']} |")
+        top = max(ops, key=lambda r: float(r["adds"]))
+        w("")
+        w(f"The largest operator is {top['operator']} ({100 * float(top['adds']) / total:.0f}%). Its depth comes "
+          "from the softmax maximum: a rotation tree over 320 lanes on the SXMs, five round trips per layer. "
+          "V^T costs 192 ABCs per layer per token, because the new token's V entries land in one lane of every "
+          "V^T row, so the rows are rebuilt from a token-major staging tile.")
+    w("")
+    w("Not modeled: the argmax on the logits, the host round trip, and real SmolLM weights. Prefill (TTFT) is "
+      "the next step.")
+    w("")
+
+
 def n101_blocks(proj):
     return sum(proj[101]["extra"].values())
 
@@ -729,6 +794,7 @@ def main():
     w("![llama sensitivity](figures/llama_sensitivity.png)")
     w("")
     decode_section(R, w)
+    smollm_section(R, w)
     out = os.path.join(R, "REPORT.md")
     with open(out, "w") as f:
         f.write("\n".join(L))

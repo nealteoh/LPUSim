@@ -1,0 +1,132 @@
+// main_smollm.cpp - one SmolLM-135M decode token at position C (a random KV cache of C tokens),
+// compiled into one program, simulated, and compared bit for bit with the golden model
+// (smollm_model.h). Prints the cycles per token and the per-operator breakdown summed over layers.
+//   smollm [--layers N] [--ctx C] [--seed S] [--token T] [--latency csv] [--no-reuse] [--csv ops.csv] [--break]
+// --break changes one row of weights of the golden model after the chip's MEM image is built, so the run must
+// end in MISMATCH (a check of the check).
+// --no-reuse gives every activation its own MEM words (so every layer's intermediates can be
+// checked after the run); the default reuses the activation words of layer l - 2.
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+
+#include "ifetch.h"
+#include "smollm.h"
+
+using namespace lpu;
+using namespace lpu::sim;
+using namespace lpu::smol;
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    int layers = kLayers, ctx = 63, seed = 1, token = -1;
+    bool reuse = true, brk = false;
+    std::string csv = "../planning/instruction-timing-table.csv", out;
+    for (int i = 1; i < argc; ++i) {
+        auto val = [&](const char* f) { return !std::strcmp(argv[i], f) && i + 1 < argc; };
+        if (val("--layers")) layers = std::atoi(argv[++i]);
+        else if (val("--ctx")) ctx = std::atoi(argv[++i]);
+        else if (val("--seed")) seed = std::atoi(argv[++i]);
+        else if (val("--token")) token = std::atoi(argv[++i]);
+        else if (val("--latency")) csv = argv[++i];
+        else if (val("--csv")) out = argv[++i];
+        else if (!std::strcmp(argv[i], "--no-reuse")) reuse = false;
+        else if (!std::strcmp(argv[i], "--break")) brk = true;
+        else { std::fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
+    }
+    if (token < 0) token = (seed * 7919) % kVocab;
+    using clk = std::chrono::steady_clock;
+    auto secs = [](clk::time_point a) { return std::chrono::duration<double>(clk::now() - a).count(); };
+    try {
+        auto t0 = clk::now();
+        Net net = build(layers, ctx, static_cast<unsigned>(seed));
+        Golden gold = golden(net, token, true);
+        std::printf("golden: %d layers, context %d, token %d (%.1f s)\n", layers, ctx, token, secs(t0));
+        const Floorplan fp;
+        LatencyTable lat;
+        lat.load_csv(csv, nullptr);
+        sched::Scheduler sch(fp, lat);
+        Simulator sim(fp, lat);
+        SmolCompiler cc(net, sim, sch, fp, reuse);
+        t0 = clk::now();
+        cc.compile(token);
+        comp::IfetchOptions iopt;
+        comp::IfetchStats ist;
+        const Program prog = comp::build_program(cc, sch, sim, fp, iopt, &ist);
+        std::printf("compiled in %.1f s\n", secs(t0));
+        if (brk) {
+            for (int i = 0; i < kDm; ++i)   // row 0 of layer 0's Wq: bit 4 of every weight
+                net.layers[0].wq[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(net.layers[0].wq[static_cast<std::size_t>(i)] ^ 16);
+            gold = golden(net, token, false);
+        }
+        t0 = clk::now();
+        sim.run(prog);
+        std::printf("simulated in %.1f s\n", secs(t0));
+        const std::int64_t cycles = sim.last_cycle + 1 + lat.stagger;
+        int checked = 0;
+        const std::string bad = cc.compare(gold, sim, &checked);
+        const std::size_t wrong = cc.wrong_logits(gold, sim);
+
+        // per operator, summed over layers. adds = cycles by which the operator's stages move the end
+        // of the program (stages overlap, so spans do not add up; adds do).
+        struct Agg { double adds = 0, span = 0, abc = 0, vxm = 0, sxm = 0, rd = 0, wr = 0, lw = 0; int n = 0, depth = 0; };
+        std::vector<std::string> order;
+        std::map<std::string, Agg> agg;
+        std::int64_t frontier = 0;
+        for (const auto& s : cc.stages) {
+            const double add = static_cast<double>(std::max<std::int64_t>(0, s.last - frontier));
+            frontier = std::max(frontier, s.last);
+            if (!agg.count(s.name)) order.push_back(s.name);
+            Agg& a = agg[s.name];
+            a.adds += add;
+            a.span += static_cast<double>(s.last - s.first);
+            a.abc += s.abc; a.vxm += s.vxm; a.sxm += s.sxm; a.rd += s.mem_read; a.wr += s.mem_write; a.lw += s.lw;
+            a.n++;
+            a.depth = std::max(a.depth, s.depth);
+        }
+        std::printf("%-12s %8s %6s %8s | %7s %7s %6s %7s %7s %5s | %5s\n", "operator", "adds", "share", "span", "ABC", "VXM", "SXM",
+                    "read", "write", "LW", "depth");
+        double tot = 0;
+        for (const auto& n : order) tot += agg[n].adds;
+        for (const auto& n : order) {
+            const Agg& a = agg[n];
+            std::printf("%-12s %8.0f %5.1f%% %8.0f | %7.0f %7.0f %6.0f %7.0f %7.0f %5.0f | %5d\n", n.c_str(), a.adds, 100 * a.adds / tot,
+                        a.span, a.abc, a.vxm, a.sxm, a.rd, a.wr, a.lw, a.depth);
+        }
+        std::printf("%-12s %8.0f\n", "total", tot);
+        if (!out.empty()) {
+            std::ofstream f(out);
+            f << "operator,adds,span,abc,vxm,sxm,mem_read,mem_write,lw,stages,depth\n";
+            for (const auto& n : order) {
+                const Agg& a = agg[n];
+                f << '"' << n << "\"," << a.adds << ',' << a.span << ',' << a.abc << ',' << a.vxm << ',' << a.sxm << ',' << a.rd << ','
+                  << a.wr << ',' << a.lw << ',' << a.n << ',' << a.depth << '\n';
+            }
+        }
+        std::printf("smollm %d layers, context %d: %lld cycles (logits written at cycle %lld), %llu ABC, %llu instructions, "
+                    "%llu violations, %llu underflows, %llu overflows\n",
+                    layers, ctx, static_cast<long long>(cycles), static_cast<long long>(cc.logits_end),
+                    static_cast<unsigned long long>(sim.abc_issued), static_cast<unsigned long long>(sim.issued),
+                    static_cast<unsigned long long>(sim.violations), static_cast<unsigned long long>(sim.underflows),
+                    static_cast<unsigned long long>(sim.overflows));
+        for (std::size_t i = 0; i < sim.violation_log.size() && i < 5; ++i) std::printf("  violation: %s\n", sim.violation_log[i].c_str());
+        std::printf("decode token: %.0f cycles = %.1f us at 1 GHz, %.0f tokens/s\n", static_cast<double>(cc.logits_end),
+                    cc.logits_end / 1e3, 1e9 / static_cast<double>(cc.logits_end));
+        const double mb = 320.0 / 1e6;
+        std::printf("MEM: %d tiles; weights %.1f MB, KV %.1f MB, constants %.2f MB, activation area %.2f MB, text %.2f MB "
+                    "(%d Ifetches, %d late)\n",
+                    cc.tiles_used, cc.weight_words * mb, cc.kv_words * mb, cc.aux_words * mb, cc.act_area_words() * mb,
+                    cc.text_words * mb, ist.ifetches, ist.late);
+        std::printf("intermediates: %d checked, wrong: %s\n", checked, bad.empty() ? "none" : bad.c_str());
+        const bool ok = bad.empty() && wrong == 0 && sim.violations == 0 && sim.underflows == 0 && sim.overflows == 0;
+        std::printf("logits: %zu of %d differ -> %s\n", wrong, kVocabP, ok ? "BIT-EXACT" : "MISMATCH");
+        return ok ? 0 : 1;
+    } catch (const std::exception& e) {
+        std::printf("FAILED: %s\n", e.what());
+        return 1;
+    }
+}

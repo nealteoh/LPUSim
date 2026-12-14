@@ -35,8 +35,16 @@ namespace llama {
 
 // n words, the same words in every slice of `slices` (replicas), or byte planes of an int32 buffer.
 struct Buf { std::vector<int> slices; int bank = 0, base = 0, n = 0; };
-// 320 x 320 tile: row f in slice f % 16, word base + (f / 16) % words_per_slice.
-struct Tile { std::vector<int> slices; int bank = 0, base = 0, words = kSuperlanes; bool west = true; int id = -1; };
+// 320 x 320 tile: row f in slice f % 16, word base + (f / 16) % words_per_slice. bases, if set, gives
+// every slice its own base address (SmolLM packs tiles that way; the toy never sets it).
+struct Tile {
+    std::vector<int> slices;
+    int bank = 0, base = 0, words = kSuperlanes;
+    bool west = true;
+    int id = -1;
+    std::vector<int> bases;
+    int at(int s) const { return bases.empty() ? base : bases[static_cast<std::size_t>(s)]; }
+};
 
 // Per stage: first / last cycle of its pipelines, and instruction issues (vectors) per unit.
 // lw counts whole tiles loaded for the stage; their 16 x 20 MEM reads are in mem_read.
@@ -74,7 +82,7 @@ public:
     std::vector<std::int64_t> pass_end;   // per pass: the cycle its last logit word is written
     std::uint64_t weight_words = 0, aux_words = 0, runtime_words = 0, text_words = 0;
 
-private:
+protected:   // SmolCompiler (smollm.h) reuses the pipeline builders
     struct AbcUse { int plane, abc, iw; };
     struct Pipe {
         sched::Pipeline p;

@@ -8,7 +8,7 @@ B        ?= build
 CORE     := compiler.cpp model.cpp lpusim.cpp sched.cpp ifetch.cpp
 HDRS     := $(wildcard *.h) ../modules_full.h
 
-all: $(B)/tests $(B)/tests_layers $(B)/resnet $(B)/roofline $(B)/viz_layers $(B)/llama
+all: $(B)/tests $(B)/tests_layers $(B)/resnet $(B)/roofline $(B)/viz_layers $(B)/llama $(B)/smollm
 
 $(B):
 	mkdir -p $(B)
@@ -22,6 +22,8 @@ $(B)/viz_layers: viz_layers.cpp $(CORE) $(HDRS) | $(B)
 	$(CXX) $(CXXFLAGS) -o $@ viz_layers.cpp $(CORE)
 $(B)/llama: main_llama.cpp llama.cpp llama_model.cpp $(CORE) $(HDRS) | $(B)
 	$(CXX) $(CXXFLAGS) -o $@ main_llama.cpp llama.cpp llama_model.cpp $(CORE)
+$(B)/smollm: main_smollm.cpp smollm.cpp smollm_model.cpp llama.cpp llama_model.cpp $(CORE) $(HDRS) | $(B)
+	$(CXX) $(CXXFLAGS) -o $@ main_smollm.cpp smollm.cpp smollm_model.cpp llama.cpp llama_model.cpp $(CORE)
 $(B)/roofline: roofline.cpp $(CORE) $(HDRS) | $(B)
 	$(CXX) $(CXXFLAGS) -o $@ roofline.cpp $(CORE)
 

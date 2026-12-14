@@ -224,3 +224,21 @@ The golden model defines every rounding; the run must match all intermediates an
   the schedule does not depend on them. Causal attention makes token t's results the same in decode as
   in prefill, so each pass is checked against the same rows of the prefill golden model. Not
   implemented for `--softmax mxm`, whose max tree spans all 64 queries.
+
+## 10. SmolLM-135M decode (`smollm_model.*`, `smollm.*`, `main_smollm.cpp`) [Ours]
+
+`planning/smollm-plan.md` has the whole mapping. `SmolCompiler` derives from `LlamaCompiler` and
+reuses its pipeline builders (`rd`, `vx`, `abc`, `requant`, `wr_tile`, ...); the golden model is
+written in the standard head layout and knows nothing of the mapping.
+* Q as 3 words of 192 lanes: word j holds query heads j, 3 + j, 6 + j in the lanes of KV heads 0, 1,
+  2, so head 3g + j masked to group g lines up with K and V's group-g lanes (GQA without lane moves).
+* K tile per 320 tokens (row f = k'_f); the new key is one row write. V: the new v is one row of a
+  token-major staging tile, and 192 ABCs with unit vectors transpose it into the chunk's V^T tile.
+* RoPE's rotate_half is an ABC on one shared permutation tile (not a second copy of Wq and Wk).
+* Softmax max: lane-wise VXM max over K tiles, then an SXM rotation tree over all 320 lanes.
+* Two values written in the same cycle must go to different slices, so a 640-lane vector is two
+  buffers on disjoint slices, and the 9 masked q words are 3 group buffers read into one edge.
+* MEM: activations reuse two regions by layer parity (low words of the 8 slices per hemisphere next
+  to the VXM); tiles get a base address per slice (`Tile::bases`), so no slice wastes words.
+* Checked: every intermediate still in MEM after the run (all of them with `--no-reuse`), the new K
+  row, V row and V^T tile of every layer, and all 49,280 logits. `--break` must end in MISMATCH.

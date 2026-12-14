@@ -1,5 +1,43 @@
 # Rohan's work log
 
+## 2026-12-13 (evening)
+
+Not committed yet. `make test` passes (it now includes a SmolLM run). The toy is unchanged
+(prefill 6,374 cycles, decode 4,355.9 per token, both bit-exact), and the frozen validation
+summary in REPORT.md is unchanged.
+
+* Added `AGENTS.md` (shared rules for all three agents) and a `CLAUDE.md` that imports it.
+* **Done: one SmolLM-135M decode token as one scheduled program.** The real shapes (d 576,
+  30 layers, GQA 9/3 heads of 64, FFN 1536, vocab 49152, tied head), random int8 weights, and a
+  random KV cache of C tokens preloaded into MEM. It's bit-exact against a new integer golden model
+  with 0 violations at every context tested. `src/llama.{h,cpp}` are free to edit again.
+  * Numbers (`results/smollm_decode.csv`, REPORT.md "SmolLM-135M decode token"): **76,051 cycles
+    per token at C = 63, 91,332 at C = 2,047** (76 to 91 us at 1 GHz, 13,149 to 10,949 tokens/s).
+    Each 320-token KV chunk adds about 2,550 cycles.
+  * **Largest context: 2,240 tokens** (C = 2,239, 7 KV chunks). An 8th chunk runs out of MEM. At
+    C = 2,047: weights 173.2 MB, KV 46.1 MB, text 0.8 MB, activation and constant area 4.6 MB.
+  * Breakdown at C = 2,047: scores+max 21% (the SXM rotation tree for the softmax max over 320
+    lanes, depth ~700 per layer), softmax 16%, gate,up 10%, V^T 9%. Weights stream at only
+    ~1.9 TB/s, so a decode token is latency-bound, not bandwidth-bound (relevant to the DRAM study).
+  * Mapping: `planning/smollm-plan.md` and ARCHITECTURE.md section 10. In short, Q goes as 3
+    words with heads grouped by KV head, so GQA needs no lane moves. There's a K tile per 320
+    tokens. V^T is rebuilt from a token-major staging tile (192 ABCs per layer). RoPE uses one
+    shared permutation tile, not rotated weight copies.
+  * Files: new `src/smollm_model.{h,cpp}` (golden), `src/smollm.{h,cpp}` (compiler),
+    `src/main_smollm.cpp`, `scripts/smollm_runs.py`, `planning/smollm-plan.md`. Changed:
+    `src/llama.h` (`private:` -> `protected:`; `Tile::bases`, a base address per slice, unused by
+    the toy), `src/llama.cpp` (LW and `wr_tile` use `Tile::at(s)`), `src/Makefile`, `Makefile`
+    (`make smollm`; `make test` runs 2 layers at C = 700 with every intermediate checked),
+    `scripts/reproduce.sh`, `scripts/report.py` (new SmolLM section after the decode section),
+    README.md, ARCHITECTURE.md.
+  * Checks: `smollm --break` changes one row of Wq after the MEM image is built and must end in
+    MISMATCH; it does, and the first wrong intermediate is that layer's q.
+  * Bugs met on the way: two writes to one slice in one cycle (fixed by per-slab buffers and three
+    group buffers for the masked q); one base address per tile wasted 11% of MEM (36 slices per
+    side is not a multiple of 16; fixed with per-slice bases).
+* Open: prefill (TTFT) as a second program; real SmolLM weights; on-chip argmax. The memmap
+  estimate (`results/smollm_memmap.md`, 1,600 tokens) is now superseded by the measured 2,240.
+
 ## 2026-12-13 (afternoon, while Rohan was away)
 
 Not committed yet. Tests pass, every run below is bit-exact with 0 violations, and the prefill

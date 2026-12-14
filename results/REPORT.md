@@ -287,3 +287,47 @@ Per operator, one decode token, 2 layers, averaged over the steps (layer operato
 | LM head | 125 | 3% | 130 | 108 | 2 | 0 | 0 | 2 |
 
 Each operator handles one vector, so it adds about its pipeline depth, and 79% of that depth is stream-register hops. Like prefill, decode is bound by distance on the chip, and with one vector per operator nothing hides that distance. The one operator with real work is the V^T rebuild: 320 ABCs per layer per token, because the new token's V entries sit in one lane of every V^T row, so every row is recomputed from the X tile. The weight tiles are loaded again for every token (the *tiles loaded* column), since 4 planes cannot hold a layer's tiles between tokens.
+
+## SmolLM-135M decode token (`smollm`, `results/smollm_decode.csv`)
+
+One decode token of SmolLM-135M runs as one scheduled program: embedding row, all 30 layers and the LM head, with every VXM and SXM step included. The shapes are the real ones: d 576, 9 query heads and 3 KV heads of 64 (GQA), FFN 1536, vocab 49152 with the LM head tied to the embedding, all padded to 320-lane slabs. The weights are random int8, and the KV cache of the C earlier tokens is random int8 preloaded into MEM. Every run below is bit-exact against an independent integer golden model (`src/smollm_model.h`) with 0 violations. `planning/smollm-plan.md` has the mapping.
+
+| context C (cached tokens) | cycles per token | us @ 1 GHz | tokens/s @ 1 GHz | tiles | KV cache (MB) |
+|---:|---:|---:|---:|---:|---:|
+| 63 | 76,051 | 76.1 | 13,149 | 1781 | 9.2 |
+| 319 | 76,026 | 76.0 | 13,153 | 1781 | 9.2 |
+| 639 | 79,897 | 79.9 | 12,516 | 1841 | 15.4 |
+| 959 | 81,980 | 82.0 | 12,198 | 1901 | 21.5 |
+| 1,279 | 84,134 | 84.1 | 11,886 | 1961 | 27.6 |
+| 1,599 | 86,121 | 86.1 | 11,612 | 2021 | 33.8 |
+| 1,919 | 89,012 | 89.0 | 11,234 | 2081 | 39.9 |
+| 2,047 | 91,332 | 91.3 | 10,949 | 2141 | 46.1 |
+| 2,239 | 91,330 | 91.3 | 10,949 | 2141 | 46.1 |
+
+* The largest context that fits is C = 2,239 (2,240 tokens with the new one), more than SmolLM's own 2,048. The next token needs an 8th 320-token KV chunk, and that run stops with MEM full. At C = 2,239, MEM holds weights 173.2 MB (1,688 tiles with padding), KV 46.1 MB, and instruction text 0.82 MB, plus a 4.6 MB area for activations and constants.
+* A token costs 76,051 cycles at C = 63 and 91,330 at C = 2,239. The cost steps up per 320-token KV chunk, not per token, because a K or V^T tile always holds 320 tokens: each extra chunk adds about 2,546 cycles (one more K tile and V^T tile per layer, with their score, exp and A.V pipelines). Nothing outside attention depends on the context.
+* Each token streams all 173.2 MB of weight tiles from MEM, which is 1.9 TB/s at 91,330 cycles per token. That is far below what MEM can deliver, so one decode token is bound by latency: 30 layers of dependent pipelines, each moving one vector.
+
+Per operator at C = 2,047, summed over the 30 layers (`results/smollm_ops_c2047.csv`). *adds* sums to the cycles per token; *depth* is the operator's deepest pipeline in one layer.
+
+| operator | adds (cycles) | share | ABC | VXM ops | SXM ops | tiles loaded | depth |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| embed | 41 | 0% | 0 | 0 | 0 | 0 | 40 |
+| norm1 | 4,760 | 5% | 60 | 690 | 0 | 60 | 164 |
+| q,k,v | 6,760 | 7% | 300 | 450 | 0 | 300 | 175 |
+| rope | 2,976 | 3% | 120 | 870 | 0 | 30 | 158 |
+| V^T | 7,911 | 9% | 5,760 | 5,760 | 0 | 30 | 166 |
+| scores+max | 18,905 | 21% | 1,890 | 7,020 | 13,230 | 210 | 704 |
+| softmax | 14,523 | 16% | 3,780 | 31,050 | 0 | 60 | 156 |
+| A.V | 4,659 | 5% | 1,890 | 2,430 | 0 | 210 | 144 |
+| merge,o | 5,458 | 6% | 180 | 630 | 0 | 180 | 142 |
+| norm2 | 4,780 | 5% | 60 | 690 | 0 | 60 | 163 |
+| gate,up | 9,442 | 10% | 600 | 900 | 0 | 600 | 139 |
+| SwiGLU | 929 | 1% | 0 | 1,350 | 0 | 0 | 33 |
+| down | 6,440 | 7% | 300 | 480 | 0 | 300 | 140 |
+| final norm | 158 | 0% | 2 | 23 | 0 | 2 | 164 |
+| LM head | 3,590 | 4% | 308 | 154 | 0 | 308 | 134 |
+
+The largest operator is scores+max (21%). Its depth comes from the softmax maximum: a rotation tree over 320 lanes on the SXMs, five round trips per layer. V^T costs 192 ABCs per layer per token, because the new token's V entries land in one lane of every V^T row, so the rows are rebuilt from a token-major staging tile.
+
+Not modeled: the argmax on the logits, the host round trip, and real SmolLM weights. Prefill (TTFT) is the next step.

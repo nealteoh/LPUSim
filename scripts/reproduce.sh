@@ -91,6 +91,9 @@ step "LLM KV cache and weight-swap cost (planning/llm-plan-kv-and-swap.md)"
 step "SmolLM-135M memory map (largest context that fits)"
 "$PYTHON" -I "$ROOT/scripts/smollm_memmap.py" --bin "$B/llama" --results "$RES" > /dev/null
 
+step "SmolLM-135M decode token (30 layers, bit-exact, context up to the largest that fits)"
+"$PYTHON" -I "$ROOT/scripts/smollm_runs.py" --bin "$B/smollm" --results "$RES" --latency "$LAT" --jobs "$JOBS"
+
 step "figures and report"
 "$PYTHON" -I "$ROOT/scripts/plots.py"
 "$PYTHON" -I "$ROOT/scripts/report.py"

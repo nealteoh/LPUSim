@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""SmolLM-135M decode runs: one token as one scheduled program, all 30 layers, bit-exact.
+
+    python3 scripts/smollm_runs.py --bin build/smollm       (or: make smollm)
+
+Writes results/smollm_decode.csv (cycles per decode token and the MEM use against the context C,
+the number of earlier tokens in the KV cache, up to the largest C that fits) and
+results/smollm_ops_c<C>.csv (the per-operator breakdown summed over the 30 layers) for C = 63 and the
+largest C. The largest C is found by running: the first context of one more 320-token KV chunk must
+fail with "MEM full". Exits non-zero if any run that fits has a violation or is not bit-exact.
+"""
+import argparse
+import csv
+import os
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONTEXTS = [63, 319, 639, 959, 1279, 1599, 1919, 2047, 2239]
+TOO_BIG = 2240   # the first context with an 8th KV chunk
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bin", default=os.path.join(ROOT, "build", "smollm"))
+    ap.add_argument("--results", default=os.path.join(ROOT, "results"))
+    ap.add_argument("--latency", default=os.path.join(ROOT, "planning", "instruction-timing-table.csv"))
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    a = ap.parse_args()
+    os.makedirs(a.results, exist_ok=True)
+
+    def run(ctx, ops=False):
+        flags = ["--ctx", str(ctx)]
+        if ops:
+            flags += ["--csv", os.path.join(a.results, f"smollm_ops_c{ctx}.csv")]
+        p = subprocess.run([a.bin, "--latency", a.latency, *flags], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           cwd=os.path.join(ROOT, "src"))
+        return ctx, p.returncode, p.stdout
+
+    jobs = [(c, c in (63, 2047)) for c in CONTEXTS] + [(TOO_BIG, False)]
+    with ThreadPoolExecutor(max_workers=a.jobs) as ex:
+        out = list(ex.map(lambda j: run(*j), jobs))
+
+    rows = []
+    for ctx, rc, text in out:
+        if ctx == TOO_BIG:
+            if "MEM full" not in text:
+                sys.exit(f"error: context {ctx} was expected not to fit:\n" + "\n".join(text.splitlines()[-4:]))
+            continue
+        m = re.search(r"decode token: (\d+) cycles", text)
+        mem = re.search(r"MEM: (\d+) tiles; weights ([\d.]+) MB, KV ([\d.]+) MB, constants ([\d.]+) MB, activation area ([\d.]+) MB, "
+                        r"text ([\d.]+) MB \((\d+) Ifetches", text)
+        tot = re.search(r"(\d+) ABC, (\d+) instructions, (\d+) violations", text)
+        if rc != 0 or not m or not mem or not tot or "BIT-EXACT" not in text or tot.group(3) != "0":
+            sys.exit(f"error: smollm --ctx {ctx} failed:\n" + "\n".join(text.splitlines()[-6:]))
+        cyc = int(m.group(1))
+        rows.append([ctx, cyc, f"{cyc / 1e3:.1f}", f"{1e9 / cyc:.0f}", mem.group(1), mem.group(2), mem.group(3),
+                     mem.group(6), mem.group(7), tot.group(1), tot.group(2), "bit-exact"])
+    with open(os.path.join(a.results, "smollm_decode.csv"), "w", newline="") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(["context", "cycles", "us_at_1GHz", "tokens_per_s", "tiles", "weights_MB", "kv_MB", "text_MB", "ifetches",
+                    "abc", "instructions", "check"])
+        w.writerows(rows)
+    for r in rows:
+        print(f"context {r[0]:>5}: {r[1]:>6} cycles per token ({r[3]} tokens/s at 1 GHz), {r[4]} tiles, KV {r[6]} MB")
+    print(f"context {TOO_BIG}: does not fit (an 8th KV chunk)")
+
+
+if __name__ == "__main__":
+    main()

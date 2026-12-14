@@ -113,6 +113,15 @@ runs in 6,374 cycles and matches its integer reference bit for bit (`make llama`
   each operator handles one vector and pays its full pipeline depth. Per-operator table and the
   PyTorch KV-cache comparison: `results/REPORT.md`.
 
+## SmolLM-135M decode token (`src/smollm*`, `make smollm`)
+
+One decode token of SmolLM-135M (d 576, 30 layers, 9 query and 3 KV heads of 64, FFN 1536, vocab
+49152, tied embeddings) runs as one scheduled program, bit-exact against an integer golden model,
+with random int8 weights and a random KV cache. It costs 76,051 cycles at context 63 and 91,332 at
+context 2,047 (76 to 91 us at 1 GHz). The largest context that fits on one chip is 2,240 tokens, with
+173 MB of weight tiles and 46 MB of KV cache. Mapping: `planning/smollm-plan.md`; numbers and the
+per-operator table: `results/REPORT.md`.
+
 ## Reproduce everything (one command)
 
 Needs a C++17 compiler, `make`, and Python 3 with matplotlib (`python3 -m pip install -r requirements.txt`).
@@ -125,6 +134,7 @@ make resnet                       # only ResNet-50/101/152 (~15 s): summary + re
 make resnet ARGS="--no-layer-overlap"   # same, with extra flags passed to every run
 make sensitivity                  # each [A] latency halved and doubled: results/figures/latency_sensitivity.png
 make llm                          # LLM plan (a)/(c): KV-cache decode + weight-swap cost -> results/llm_kv.md
+make smollm                       # SmolLM-135M decode token vs context (~10 s) -> results/smollm_decode.csv
 ```
 
 The default build dir is `./build`, or `~/.cache/lpusim-build` when the checkout's path contains

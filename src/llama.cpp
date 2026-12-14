@@ -265,7 +265,7 @@ int LlamaCompiler::abc(Pipe& P, const Tile& t, int e, int sub) {
         const int e16 = lw.add_edge(16);
         for (int s = 0; s < 16; ++s)
             for (int r = 0; r < kSuperlanes; r += t.words) {
-                const int id = lw.add_op(mem_op(false, t.slices[U(s)], t.base, t.words, r));
+                const int id = lw.add_op(mem_op(false, t.slices[U(s)], t.at(s), t.words, r));
                 lw.produce(id, e16, s, 1);
             }
         POp o;
@@ -338,7 +338,7 @@ void LlamaCompiler::wr_tile(Pipe& P, int e, const Tile& t, int row0) {
         if (ps.tile == t.id) ps.tile = -1;
     for (int m = 0; m < P.n; ++m) {
         const int f = row0 + m;
-        P.p.consume(P.p.add_op(mem_op(true, t.slices[U(f % 16)], t.base + f / 16, 1, m)), 0, e, 0, 1);
+        P.p.consume(P.p.add_op(mem_op(true, t.slices[U(f % 16)], t.at(f % 16) + f / 16, 1, m)), 0, e, 0, 1);
     }
 }
 
