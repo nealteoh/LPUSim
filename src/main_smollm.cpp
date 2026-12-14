@@ -13,6 +13,11 @@
 // other vocab rows, so their logits equal the largest exactly. 1: rows w - 320 (same lane, an earlier slab),
 // w + 1 and 49151 (the last real lane), so the first, w - 320, must win; 2: rows w + 1, w + 320 and 49151, so w
 // must still win. (Every other row is unchanged, and only the input tokens' rows feed the layers.)
+// Real weights: --weights FILE (scripts/smollm_export.py) --prompt "id,id,..." (token ids, scripts/smollm_real.py
+// tokenizes). Decode: the KV cache is the golden prefill's k' and v of all prompt tokens but the last, which is then
+// decoded at position C = (prompt length - 1); with --prefill the whole prompt is the prefill (any N). The scale
+// constants are calibrated on the whole prompt. --gen K continues K more tokens greedily on the golden model (host only),
+// --dump-logits FILE writes the 49,280 int32 logits the chip computed.
 // --no-reuse gives every activation its own MEM words (so every layer's intermediates can be
 // checked after the run); the default reuses the activation words of layer l - 2.
 #include <algorithm>
@@ -35,7 +40,8 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int layers = kLayers, ctx = 63, seed = 1, token = -1, prefill = 0, chunk = 64, reg = 0, tie = 0;
     bool reuse = true, brk = false, amax = true;
-    std::string csv = "../planning/instruction-timing-table.csv", out;
+    std::string csv = "../planning/instruction-timing-table.csv", out, wfile, pstr, dump;
+    int gen = 0;
     for (int i = 1; i < argc; ++i) {
         auto val = [&](const char* f) { return !std::strcmp(argv[i], f) && i + 1 < argc; };
         if (val("--layers")) layers = std::atoi(argv[++i]);
@@ -46,6 +52,10 @@ int main(int argc, char** argv) {
         else if (val("--chunk")) chunk = std::atoi(argv[++i]);
         else if (val("--reg")) reg = std::atoi(argv[++i]);
         else if (val("--tie")) tie = std::atoi(argv[++i]);
+        else if (val("--weights")) wfile = argv[++i];
+        else if (val("--prompt")) pstr = argv[++i];
+        else if (val("--gen")) gen = std::atoi(argv[++i]);
+        else if (val("--dump-logits")) dump = argv[++i];
         else if (val("--latency")) csv = argv[++i];
         else if (val("--csv")) out = argv[++i];
         else if (!std::strcmp(argv[i], "--no-reuse")) reuse = false;
@@ -58,14 +68,36 @@ int main(int argc, char** argv) {
     auto secs = [](clk::time_point a) { return std::chrono::duration<double>(clk::now() - a).count(); };
     try {
         auto t0 = clk::now();
+        std::vector<int> ids;   // real prompt
+        for (std::size_t a = 0; a < pstr.size();) {
+            std::size_t b = pstr.find(',', a);
+            if (b == std::string::npos) b = pstr.size();
+            if (b > a) ids.push_back(std::atoi(pstr.substr(a, b - a).c_str()));
+            a = b + 1;
+        }
+        const bool real = !wfile.empty();
+        if (real && ids.empty()) throw std::runtime_error("--weights needs --prompt id,id,...");
+        if (real && prefill > 0) prefill = static_cast<int>(ids.size());
+        if (real && prefill == 0 && ids.size() < 2) throw std::runtime_error("decode with real weights needs a prompt of 2 or more tokens");
         if (prefill > 0) ctx = 0;
-        Net net = build(layers, ctx, static_cast<unsigned>(seed));
+        if (real && prefill == 0) ctx = static_cast<int>(ids.size()) - 1;
+        Net net = real ? load(wfile, layers) : build(layers, ctx, static_cast<unsigned>(seed));
         std::vector<int> prompt;
-        for (int t = 0; t < prefill; ++t) prompt.push_back(static_cast<int>((static_cast<long long>(seed) * 7919 + t * 104729LL) % kVocab));
+        if (real && prefill > 0) prompt = ids;
+        else for (int t = 0; t < prefill; ++t) prompt.push_back(static_cast<int>((static_cast<long long>(seed) * 7919 + t * 104729LL) % kVocab));
         const int keep_from = reuse ? layers - 1 : 0;
         Golden gold;
         PrefillGolden pgold;
-        if (prefill > 0) {
+        if (real && prefill == 0) {   // the prompt but its last token is the KV cache; the last token is decoded
+            token = ids.back();
+            // calibrated on the whole prompt (as --prefill is); causal attention leaves the earlier tokens' k' and v as
+            // a prefill of them alone would give, so they are the cache, and the last token is decoded against it
+            const PrefillGolden pre = golden_prefill(net, ids, true, layers);
+            set_cache(net, pre, ctx);
+            gold = golden(net, token, false);
+            std::printf("golden: real SmolLM-135M, %d layers, KV cache = prefill of %d prompt tokens, decoding token %d (%.1f s)\n",
+                        layers, ctx, token, secs(t0));
+        } else if (prefill > 0) {
             pgold = golden_prefill(net, prompt, true, keep_from);
             std::printf("golden: %d layers, prefill of %d tokens (%.1f s)\n", layers, prefill, secs(t0));
         } else {
@@ -138,6 +170,25 @@ int main(int argc, char** argv) {
         const int want_tok = static_cast<int>(std::max_element(gl.begin(), gl.begin() + kVocab) - gl.begin());
         const int got_tok = amax ? cc.read_token(sim) : want_tok;
         const std::int64_t tend = amax ? cc.token_end : cc.logits_end;
+        if (!dump.empty()) {
+            std::vector<std::int32_t> lg(kVocabP);
+            for (int i = 0; i < kVocabP; ++i) lg[static_cast<std::size_t>(i)] = gl[static_cast<std::size_t>(i)];
+            if (wrong == 0) {   // bit-exact, so the golden logits are the chip's
+                std::ofstream df(dump, std::ios::binary);
+                df.write(reinterpret_cast<const char*>(lg.data()), static_cast<std::streamsize>(lg.size() * 4));
+            }
+        }
+        if (real && gen > 0) {   // greedy continuation on the golden model (host), recalibrated each step (after the chip check)
+            std::vector<int> seq = ids;
+            seq.push_back(want_tok);
+            std::printf("golden continuation:");
+            for (int g = 0; g < gen; ++g) {
+                const PrefillGolden pg = golden_prefill(net, seq, true, layers);   // recalibrated on the longer sequence
+                seq.push_back(static_cast<int>(std::max_element(pg.logits.begin(), pg.logits.begin() + kVocab) - pg.logits.begin()));
+                std::printf(" %d", seq.back());
+            }
+            std::printf("\n");
+        }
 
         // per operator, summed over layers. adds = cycles by which the operator's stages move the end
         // of the program (stages overlap, so spans do not add up; adds do).

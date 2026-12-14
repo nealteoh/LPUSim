@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace lpu {
@@ -422,7 +423,7 @@ int SmolCompiler::read_token(Simulator& s) const {
 // RMSNorm of a 2-slab vector. Per lane u = -(x0^2 + x1^2) lies in [-32768, 0], so its high digit
 // round(u / 256) lies in [-128, 0] and fits int8: sum u = 256 * sum hi + sum lo (lo = byte 0 of u), two
 // ABCs on all-ones tiles. Each digit gets its own reads of x: a stream cannot wait.
-SmolCompiler::Vec SmolCompiler::norm(const std::string& name, const Vec& x, float c, int copies) {
+SmolCompiler::Vec SmolCompiler::norm(const std::string& name, const Vec& x, float c, int copies, bool gain) {
     const Vec out = act2(false, copies, {&x[0], &x[1]});
     Pipe P = pipe(name, n_);
     auto negsq = [&]() {
@@ -437,7 +438,7 @@ SmolCompiler::Vec SmolCompiler::norm(const std::string& name, const Vec& x, floa
     const int r = fx(P, Opcode::VxmRsqrt, i2f(P, s, 4));
     for (int k = 0; k < 2; ++k) {
         int y = fx(P, Opcode::VxmMul, i2f(P, rd(P, x[U(k)]), 1), r);
-        y = fx(P, Opcode::VxmMul, y, -1, c);
+        y = gain ? fx(P, Opcode::VxmMul, y, rd32c(P, gain_[U(k)])) : fx(P, Opcode::VxmMul, y, -1, c);
         wr(P, f2i8(P, y), out[U(k)]);
     }
     place(P);
@@ -776,6 +777,20 @@ void SmolCompiler::setup(int cache) {
         for (int i = 0; i < kKv; ++i) v[U(i)] = i / kHd == h / kGroup ? 1 : 0;
         sim_.mem(amask_.slices[0])[U(amask_.base + h)] = v;
     }
+    if (!snet_.gain_c.empty()) {   // real weights: the final norm's gain, fp32 bits, byte plane b in slice b
+        std::vector<const Buf*> av;
+        for (const Buf& b : sel_w_) av.push_back(&b);
+        for (const Buf& b : sel_e_) av.push_back(&b);
+        for (int k = 0; k < 2; ++k) {
+            gain_[U(k)] = pool_buf(k == 0, 4, 1, av);
+            av.push_back(&gain_[U(k)]);
+            for (int i = 0; i < kLanes; ++i) {
+                std::uint32_t u;
+                std::memcpy(&u, &snet_.gain_c[U(k * kLanes + i)], 4);
+                for (int b = 0; b < 4; ++b) sim_.mem(gain_[U(k)].slices[U(b)])[U(gain_[U(k)].base)][U(i)] = static_cast<std::uint8_t>(u >> (8 * b));
+            }
+        }
+    }
     if (argmax) {   // argmax constants (see argmax_tail): East jvc_[0], jvc_[1], lq_, lr_ in four slices; West padw_, one_
         auto cwords = [&](Buf b, const std::function<int(int, int)>& lane) {
             for (int w = 0; w < b.n; ++w) {
@@ -969,7 +984,7 @@ void SmolCompiler::finish(const Vec& x) {
     const int nl = static_cast<int>(snet_.layers.size());
     layer_now_ = nl;
     stage_ = "final norm";
-    const Vec nf = norm("final norm", x, snet_.c_norm_f, 2);
+    const Vec nf = norm("final norm", x, snet_.c_norm_f, 2, !snet_.gain_c.empty());
     keep("nf", nf, nl);
     stage_ = "LM head";
     if (argmax) {   // the logits go straight into the argmax's level-0 buffers

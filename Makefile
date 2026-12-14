@@ -85,7 +85,13 @@ memmap: build
 smollm: build
 	"$(PY)" -I scripts/smollm_runs.py --bin "$(B)/smollm"
 
+# Real SmolLM-135M weights: needs weights/model.safetensors, config.json, tokenizer.json from
+# huggingface.co/HuggingFaceTB/SmolLM-135M (git-ignored) and `pip install tokenizers`. Exports int8, then
+# checks the chip's next token against an fp32 reference: results/smollm_real.{csv,md}. Not part of `make`.
+smollm-real: build
+	"$(PY)" scripts/smollm_real.py --bin "$(B)/smollm"
+
 clean:
 	rm -rf "$(B)"
 
-.PHONY: reproduce build test resnet sensitivity llm llama ref ref-check memmap smollm clean
+.PHONY: reproduce build test resnet sensitivity llm llama ref ref-check memmap smollm smollm-real clean

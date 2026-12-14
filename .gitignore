@@ -225,3 +225,6 @@ results/**/*_iqfill.csv
 results/logs/
 results/*.npz
 results/viz/
+
+# real model checkpoint and its int8 export (scripts/smollm_export.py)
+weights/

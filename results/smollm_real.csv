@@ -1,0 +1,12 @@
+prompt,tokens,fp32_next,chip_next,match,chip_rank_in_fp32,top5_overlap,logit_cosine,cycles,fp32_continuation,int8_continuation
+The capital of France is,5, Paris, is,False,145,0,-0.6123,77863, Paris. It is the largest city," is also
+"""""""""
+The chemical symbol for gold is,6, Au,opath,False,20702,0,0.2648,77863," Au.
+What is the symbol",opathfilenamefilenameOTOHAFORMATIT
+def fibonacci(n):,6,"
+   ", ,False,11,0,0.4699,77876,"
+    if n <= 1:"," 
+ andfor elsefor"""""""
+"Once upon a time, there was a little",9, girl, time,False,394,0,-0.8374,77875, girl named Lily who loved to play, time other but: that with:
+"1, 2, 3, 4, 5,",14, , ,True,1,2,-0.4478,77865," 6, 7, "," 9ightedness,WCodaleered"
+The largest planet in our solar system is,8, Jupiter, you,False,1340,0,-0.1033,77863," Jupiter, which is the largest planet", you solar programus clondell

@@ -255,6 +255,13 @@ written in the standard head layout and knows nothing of the mapping.
   logits' first largest index (`--tie 1` / `--tie 2` copy the winner's embedding row to other rows,
   so ties must resolve to the first). `--break` must end in MISMATCH.
 
+Real weights (`smollm --weights FILE --prompt ids`, `scripts/smollm_export.py`, `scripts/smollm_real.py`): the
+checkpoint is quantized to int8 per tensor, with the two RMSNorm gains inside each layer folded into the matrices
+that read the norm. The final norm's gain cannot be folded (the LM head is also the input embedding), so with real
+weights the final norm multiplies by c gain_i per lane (an fp32 word per slab in tile slices) instead of the scalar
+c. Decode takes its KV cache from the golden prefill of the prompt's earlier tokens; constants are calibrated on the
+whole prompt. Random-weight runs are unchanged.
+
 Prefill (`compile_prefill`, `smollm --prefill N --chunk tc`): the prompt from an empty cache, in passes
 of tc tokens (tc divides 320, so a pass stays inside one KV chunk); every pipeline carries tc tokens.
 * Per pass: embedding rows (one read per token into one edge), the 30 layers, K rows and staging rows

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <random>
 #include <stdexcept>
 
@@ -93,6 +94,30 @@ Mat rmsnorm(const Mat& x, float* c, bool calib, float* scale) {
     *scale = std::sqrt(static_cast<float>(kDm)) / *c;
     Mat y(x.size());
     for (std::size_t i = 0; i < v.size(); ++i) y[i] = f2i8(v[i] * *c);
+    return y;
+}
+
+// Final norm with a per-lane gain, rows of [n][640]: n_i = f2i8(v_i * g_i), v = x / sqrt(sum x^2) as in
+// rmsnorm, g_i = c * gain_i (fp32, kept in N.gain_c so the chip uses the same constants); c is calibrated
+// so that the 99.9th percentile of |v_i gain_i| over the real lanes maps to 120.
+Mat rmsnorm_gain(Net& N, const Mat& x, int n, bool calib) {
+    std::vector<float> v(x.size()), real;
+    for (int t = 0; t < n; ++t) {
+        std::int32_t s = 0;
+        for (int i = 0; i < kDp; ++i) s += x[U(t * kDp + i)] * x[U(t * kDp + i)];
+        const float r = 1.0f / std::sqrt(static_cast<float>(std::max(s, 1)));
+        for (int i = 0; i < kDp; ++i) {
+            v[U(t * kDp + i)] = static_cast<float>(x[U(t * kDp + i)]) * r;
+            if (i < kDm) real.push_back(v[U(t * kDp + i)] * N.gain_f[U(i)]);
+        }
+    }
+    if (calib || N.gain_c.empty()) {
+        if (calib) N.c_norm_f = 120.0f / p999(real);
+        N.gain_c.assign(kDp, 0.0f);
+        for (int i = 0; i < kDm; ++i) N.gain_c[U(i)] = N.c_norm_f * N.gain_f[U(i)];
+    }
+    Mat y(x.size());
+    for (std::size_t i = 0; i < v.size(); ++i) y[i] = f2i8(v[i] * N.gain_c[i % kDp]);
     return y;
 }
 
@@ -238,7 +263,7 @@ Golden golden(Net& N, int token, bool calib) {
         G.layers.push_back(std::move(T));
     }
     float sn;
-    G.nf = rmsnorm(x, &N.c_norm_f, calib, &sn);
+    G.nf = N.gain_f.empty() ? rmsnorm(x, &N.c_norm_f, calib, &sn) : rmsnorm_gain(N, x, 1, calib);
     for (I64 v : matvec(N.embed, kVocabP, kDp, G.nf)) G.logits.push_back(static_cast<std::int32_t>(v));
     return G;
 }
@@ -393,10 +418,73 @@ PrefillGolden golden_prefill(Net& N, const std::vector<int>& tok, bool calib, in
         G.layers.push_back(std::move(T));
     }
     float sn;
-    const Mat nf = rmsnorm_rows(x, n, &N.c_norm_f, calib, &sn);
+    const Mat nf = N.gain_f.empty() ? rmsnorm_rows(x, n, &N.c_norm_f, calib, &sn) : rmsnorm_gain(N, x, n, calib);
     G.nf.assign(nf.end() - kDp, nf.end());
     for (I64 v : matvec(N.embed, kVocabP, kDp, G.nf)) G.logits.push_back(static_cast<std::int32_t>(v));
     return G;
+}
+
+Net load(const std::string& path, int layers) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("smollm: cannot open " + path + " (run scripts/smollm_export.py)");
+    auto rd = [&](void* p, std::size_t n) {
+        if (std::fread(p, 1, n, f) != n) { std::fclose(f); throw std::runtime_error("smollm: " + path + " is truncated"); }
+    };
+    char magic[8];
+    rd(magic, 8);
+    std::int32_t nl = 0;
+    rd(&nl, 4);
+    if (std::string(magic, 8) != "LPUSMOL1" || nl != kLayers) { std::fclose(f); throw std::runtime_error("smollm: " + path + " is not a SmolLM-135M export"); }
+    if (layers < 1 || layers > nl) { std::fclose(f); throw std::runtime_error("smollm: --layers must be 1 .. 30 with real weights"); }
+    // [rows][cols] int8 into the top-left corner of a zero [prow][pcol] matrix
+    auto mat = [&](int rows, int cols, int prow, int pcol, float* scale, bool keep) {
+        rd(scale, 4);
+        std::vector<std::int8_t> raw(U(rows) * U(cols));
+        rd(raw.data(), raw.size());
+        Mat q;
+        if (!keep) return q;
+        q.assign(U(prow) * U(pcol), 0);
+        for (int r = 0; r < rows; ++r)
+            std::copy_n(raw.begin() + static_cast<long>(r) * cols, cols, q.begin() + static_cast<long>(r) * pcol);
+        return q;
+    };
+    Net N;
+    N.ctx = 0;
+    for (int l = 0; l < nl; ++l) {
+        LayerW L;
+        const bool keep = l < layers;
+        L.wq = mat(kDm, kDm, kDm, kDp, &L.sq, keep);
+        L.wk = mat(kKv, kDm, kKv, kDp, &L.sk, keep);
+        L.wv = mat(kKv, kDm, kKv, kDp, &L.sv, keep);
+        L.wo = mat(kDm, kDm, kDp, kDm, &L.so, keep);
+        L.gate = mat(kFf, kDm, kFfp, kDp, &L.sgate, keep);
+        L.up = mat(kFf, kDm, kFfp, kDp, &L.sup, keep);
+        L.down = mat(kDm, kFf, kDp, kFfp, &L.sdown, keep);
+        if (keep) N.layers.push_back(std::move(L));
+    }
+    N.embed = mat(kVocab, kDm, kVocabP, kDp, &N.s_embed, true);
+    N.gain_f.resize(kDm);
+    rd(N.gain_f.data(), kDm * sizeof(float));
+    std::fclose(f);
+    N.cos8.assign(kHd, 0);
+    N.sin8.assign(kHd, 0);
+    N.cos8[0] = 127;   // position 0 until set_cache
+    for (int d = 0; d < kHd; ++d) N.cos8[U(d)] = 127;
+    return N;
+}
+
+void set_cache(Net& N, const PrefillGolden& pre, int ctx) {
+    N.ctx = ctx;
+    for (std::size_t l = 0; l < N.layers.size(); ++l) {
+        const PrefillLayer& P = pre.layers[l];
+        if (P.k.size() < U(ctx) * kKv) throw std::runtime_error("smollm: the prefill is shorter than the context");
+        N.layers[l].kc.assign(P.k.begin(), P.k.begin() + static_cast<long>(ctx) * kKv);
+        N.layers[l].vc.assign(P.v.begin(), P.v.begin() + static_cast<long>(ctx) * kKv);
+    }
+    Mat c8, s8;
+    rope_tables(ctx + 1, &c8, &s8);
+    N.cos8.assign(c8.end() - kHd, c8.end());
+    N.sin8.assign(s8.end() - kHd, s8.end());
 }
 
 }  // namespace smol

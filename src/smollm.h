@@ -82,7 +82,7 @@ private:
 
     // pipelines
     int rotate(Pipe& P, int e, int w, bool west, int set, const Buf* sel);
-    Vec norm(const std::string& name, const Vec& x, float c, int copies);
+    Vec norm(const std::string& name, const Vec& x, float c, int copies, bool gain = false);   // gain: per lane (gain_)
     int rd_heads(Pipe& P, const std::array<Buf, 3>& mq, int pref);   // 9 masked q words from 3 group buffers
     int rd_rep(Pipe& P, const Buf& b, int off, int reps);       // rows off .. off + n_ - 1, reps times over
     int rd_words(Pipe& P, const Buf& b, int words);             // word w for n_ vectors in a row, w = 0 .. words-1
@@ -128,6 +128,7 @@ private:
     std::vector<int> lvl_n_;
     Buf lg_last_, gmax_, tok_, padw_, one_, lq_, lr_;
     std::array<Buf, 2> jvc_;
+    std::array<Buf, 2> gain_;                  // real weights: the final norm's fp32 gain per lane, per slab (tile slices)
 };
 
 }  // namespace smol

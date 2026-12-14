@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "llama_model.h"
@@ -50,6 +51,9 @@ struct Net {
     float s_embed = 1, c_norm_f = 1;
     int ctx = 63;              // C: earlier tokens in the cache; the decoded token is at position C
     Mat cos8, sin8;            // [64]: RoPE at position C, per lane of a head
+    // Final RMSNorm gain per lane [576] (real weights, load()); empty = none (random weights). With a gain
+    // the final norm is n = f2i8(v * g_i), g_i = c_norm_f * gain_i in fp32 (gain_c, set by calibration).
+    std::vector<float> gain_f, gain_c;
 };
 
 struct LayerTrace {
@@ -83,6 +87,10 @@ struct PrefillGolden {
 
 // Random weights (seed), a random KV cache of ctx tokens per layer.
 Net build(int layers, int ctx, unsigned seed);
+// The real SmolLM-135M from scripts/smollm_export.py's file (the first `layers` layers), with an empty KV
+// cache; set_cache() fills it from a prefill (the real prompt's k' and v) and sets RoPE for position ctx.
+Net load(const std::string& path, int layers);
+void set_cache(Net& net, const struct PrefillGolden& pre, int ctx);
 // One decode token; calibrate = true first picks every scale constant from this input.
 Golden golden(Net& net, int token, bool calibrate);
 // RoPE tables [n][64] for positions 0 .. n - 1 (int8, 127 cos / sin).

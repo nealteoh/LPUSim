@@ -95,4 +95,5 @@ fp32 nonlinearities, every rounding defined. Two things are new:
 
 ## Later
 
-Real SmolLM weights (export from Hugging Face like `scripts/llama_ref_check.py`), and cheaper V^T upkeep (192 ABCs per layer per token is the price of the staging-tile transpose).
+Real SmolLM weights: wired up (14 Dec 2026, `make smollm-real`, ARCHITECTURE.md section 10); the measured
+agreement with fp32 is in `results/smollm_real.md` once the checkpoint is in `weights/`. And cheaper V^T upkeep (192 ABCs per layer per token is the price of the staging-tile transpose).
