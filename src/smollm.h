@@ -51,6 +51,11 @@ public:
     bool periodic = false;           // prefill: every pass starts after the previous one, from the same compiler state
     int attn_groups = 1;             // prefill attention: 1 = all 9 query heads per pipeline, 3 = one KV group (3 heads) at a time
     std::int64_t logits_end = 0;     // cycle the last logit word is written
+    // On-chip argmax: the next token = the first index of the largest of the 49,152 real logits, written
+    // to MEM as an int32 in every lane (set before compile; off = the program ends at the logits).
+    bool argmax = true;
+    std::int64_t token_end = 0;      // cycle the token word is written (argmax on)
+    int read_token(sim::Simulator& s) const;   // -1 if its lanes disagree
     // MEM words set aside for activations (two regions) and small constants, in the 16 activation slices
     std::uint64_t act_area_words() const { return 2ull * kAct * 2 * (kConstW + 2 * reg_w_); }   // 2 sides x 8 slices x 2 banks
 
@@ -105,6 +110,9 @@ private:
     void layer(int l, Vec& x, int reg);
     Buf attention_prefill(int l, const std::array<Buf, 3>& mq);
     void finish(const Vec& x);                                  // final norm and LM head of one token
+    void argmax_tail();                                         // after the LM head: the next token
+    int rd32c(Pipe& P, const Buf& b);                           // int32 word, the same for every vector
+    void wr32r(Pipe& P, int e, const Buf& b, int m0, int n);    // int32: vectors m0 .. m0 + n - 1
     void keep(const std::string& name, const Buf& b, int layer, int off = 0) { kept_.push_back({name, b, layer, off, t0_, n_, pass_}); }
     void keep(const std::string& name, const Vec& v, int layer) { keep(name, v[0], layer, 0); keep(name, v[1], layer, 1); }
 
@@ -133,6 +141,12 @@ private:
     std::vector<Buf> sel_w_, sel_e_;           // Select codes: West w = 1, 4, 16, 64, 64; East 2w, 3w
     std::vector<Kept> kept_;
     std::vector<Buf> logit_buf_;
+    // argmax: per level k a West and an East int32 buffer of lvl_n_[k] words (level 0 = the logits of vocab
+    // slabs 0 .. 76 and 77 .. 153, slab 153's padding lanes at -2^30); constants in the activation slices
+    std::vector<std::array<Buf, 2>> lvl_;
+    std::vector<int> lvl_n_;
+    Buf lg_last_, gmax_, tok_, padw_, one_, lq_, lr_;
+    std::array<Buf, 2> jvc_;
 };
 
 }  // namespace smol

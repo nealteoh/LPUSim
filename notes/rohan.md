@@ -33,12 +33,17 @@ summary is unchanged.
   tokens at 30 layers fails with "no MEM left to unshare": an unshared piece must get words on its
   own slice, and the busiest slices fill first, while the total is far from full.
 
+* Merged raidul/onchip-argmax on top (conflicts in main_smollm.cpp, report.py, README, ARCHITECTURE:
+  both sides kept; results regenerated with full `make`). Token time now runs to the argmax: 77,909
+  cycles at C = 63, 93,114 at C = 2,047 (argmax 1,753); prefill 960: 5,946,918 cycles. `make test`
+  passes, including the argmax tie check.
+
 Open:
 * `smollm --prefill 1280 --chunk 40 --periodic` (30 layers) segfaults in `Scheduler::place` called
   from the Ifetch search (also with the binary before this change). ASAN run pending.
 * Next compiler round: unshared pieces onto another slice; one activation region (~5 MB); grouped
   attention with its own scratch per group so groups overlap.
-* Then: merge raidul/onchip-argmax, finish real weights (per-lane requant, Raidul's study), repo
+* Then: finish real weights (per-lane requant, Raidul's study), repo
   move to p29-lpusim (Neal).
 
 ## 2026-12-13 (late night): shared instruction text for prefill passes

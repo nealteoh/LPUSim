@@ -1,3 +1,3 @@
 prompt,chunk,passes,cycles,us_at_1GHz,prompt_tokens_per_s,tiles,kv_MB,constants_MB,activation_area_MB,text_MB,ifetches,shared_bodies,refills_shared,refills_unshared,abc,instructions,check
-128,40,4,942187,942.2,135854,1873,10.0,4.53,9.99,3.15,6629,2,1231,369,674230,15698248,bit-exact
-320,40,8,2167325,2167.3,147647,1873,10.0,4.66,9.99,3.74,13877,7,7541,2208,1653430,37724669,bit-exact
+128,40,4,944145,944.1,135572,1873,10.0,4.58,9.99,3.15,6632,2,1238,363,674230,15704100,bit-exact
+320,40,8,2169413,2169.4,147505,1873,10.0,4.71,9.99,3.73,13901,7,7585,2186,1653430,37730557,bit-exact

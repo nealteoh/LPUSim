@@ -371,6 +371,105 @@ void SmolCompiler::max_rounds(const std::string& pre, const Buf& out) {
     }
 }
 
+int SmolCompiler::rd32c(Pipe& P, const Buf& b) {
+    const int e = P.p.add_edge(4);
+    for (int k = 0; k < 4; ++k) {
+        const int g = b.slices[U(k)];
+        if (std::find(P.rd.begin(), P.rd.end(), g) != P.rd.end()) throw std::runtime_error("smollm: pipeline " + P.p.name + " reads two buffers from one slice");
+        P.rd.push_back(g);
+        POp o = mem_read(g, b.base, P.n, 0);
+        o.stride = 0;
+        o.label = "read const";
+        P.p.produce(P.p.add_op(o), e, k, 1);
+    }
+    return e;
+}
+
+void SmolCompiler::wr32r(Pipe& P, int e, const Buf& b, int m0, int n) {
+    for (int k = 0; k < 4; ++k) {
+        POp o;
+        o.queue = q_mem_write(b.slices[U(k)]);
+        o.ins.in.opcode = Opcode::MemWrite;
+        o.mk = MemKind::WriteSeq;
+        o.mem_g = b.slices[U(k)];
+        o.addr0 = b.base;
+        o.n = n;
+        o.m0 = m0;
+        o.kind = 'W';
+        o.label = "write";
+        P.p.consume(P.p.add_op(o), 0, e, k, 1);
+    }
+}
+
+// On-chip argmax of the logits in lvl_[0] (vocab slab jv in word jv % 77 of side jv / 77), as the VXM
+// has only add, sub, mul, max and convert on integers (no compare or select):
+//  1. G = the largest logit: a lane-wise max over the slabs (a tree: level k + 1 = the max of level k's
+//     West and East buffers, its first half written West and its second half East; with an odd count
+//     the halves overlap by one word, which a max does not mind), then the SXM rotation tree over 320 lanes.
+//  2. key = 2^30 t - 320 (jv - 77), t = max(logit - G, -1): 0 where the logit is G, -1 elsewhere. The
+//     same tree; the lane's index is subtracted after it (it does not depend on jv), then the rotation
+//     tree: the largest key is -(index - 24640) for the smallest index holding G, so ties go to the first.
+//  3. token = 24640 - max key, int32 in every lane. Padding lanes hold -2^30 and never win: |logit| < 2^24.
+void SmolCompiler::argmax_tail() {
+    stage_ = "argmax";
+    const int K = static_cast<int>(lvl_.size());
+    auto round = [&](int k, const std::string& name) {   // level k -> level k + 1
+        const int n = lvl_n_[U(k)], h = lvl_n_[U(k + 1)];
+        Pipe P = pipe(name + " " + std::to_string(k), n);
+        const int x = rd32(P, lvl_[U(k)][0]), y = rd32(P, lvl_[U(k)][1]);
+        wr32r(P, vx(P, Opcode::VxmMax, x, 4, y, 4, 4, 0), lvl_[U(k + 1)][0], 0, h);   // the VXM drives one direction per result
+        wr32r(P, vx(P, Opcode::VxmMax, x, 4, y, 4, 4, 0), lvl_[U(k + 1)][1], n - h, h);
+        place(P);
+    };
+    // 1. the largest logit
+    for (int k = 0; k + 1 < K; ++k) round(k, "argmax max");
+    {
+        Pipe P = pipe("argmax max tree", 1);
+        const int m = vx(P, Opcode::VxmMax, rd32(P, lvl_[U(K - 1)][0]), 4, rd32(P, lvl_[U(K - 1)][1]), 4, 4, 0);
+        wr32(P, max_tree(P, m), gmax_);
+        place(P);
+    }
+    // 2. keys of level 0, folded once into level 1
+    {
+        const int n = lvl_n_[0], h = lvl_n_[1];
+        Pipe P = pipe("argmax key", n);
+        const int g = rd32c(P, gmax_);
+        std::array<int, 2> key{};
+        for (int s = 0; s < 2; ++s) {
+            const int d = vx(P, Opcode::VxmSub, rd32(P, lvl_[0][U(s)]), 4, g, 4, 4, 0);
+            const int t = vx(P, Opcode::VxmMax, d, 4, -1, 0, 4, -1);
+            const int j = vx(P, Opcode::VxmMul, rd(P, jvc_[U(s)]), 1, -1, 0, 4, kLanes);
+            key[U(s)] = vx(P, Opcode::VxmSub, vx(P, Opcode::VxmMul, t, 4, -1, 0, 4, 1 << 30), 4, j, 4, 4, 0);
+        }
+        wr32r(P, vx(P, Opcode::VxmMax, key[0], 4, key[1], 4, 4, 0), lvl_[1][0], 0, h);
+        wr32r(P, vx(P, Opcode::VxmMax, key[0], 4, key[1], 4, 4, 0), lvl_[1][1], n - h, h);
+        place(P);
+    }
+    for (int k = 1; k + 1 < K; ++k) round(k, "argmax key max");
+    // 3. minus the lane index, the rotation tree, the token
+    {
+        Pipe P = pipe("argmax token", 1);
+        const int m = vx(P, Opcode::VxmMax, rd32(P, lvl_[U(K - 1)][0]), 4, rd32(P, lvl_[U(K - 1)][1]), 4, 4, 0);
+        const int lane = vx(P, Opcode::VxmAdd, vx(P, Opcode::VxmMul, rd_const(P, lq_), 1, -1, 0, 4, 64), 4, rd_const(P, lr_), 1, 4, 0);
+        const int best = max_tree(P, vx(P, Opcode::VxmSub, m, 4, lane, 4, 4, 0));
+        const int base = vx(P, Opcode::VxmMul, rd_const(P, one_), 1, -1, 0, 4, (kVocabP / kLanes / 2) * kLanes);
+        wr32(P, vx(P, Opcode::VxmSub, base, 4, best, 4, 4, 0), tok_);
+        place(P);
+    }
+}
+
+int SmolCompiler::read_token(Simulator& s) const {
+    int tok = -2;
+    for (int i = 0; i < kLanes; ++i) {
+        std::uint32_t u = 0;
+        for (int k = 0; k < 4; ++k) u |= static_cast<std::uint32_t>(s.mem(tok_.slices[U(k)])[U(tok_.base)][U(i)]) << (8 * k);
+        const int v = static_cast<std::int32_t>(u);
+        if (tok == -2) tok = v;
+        else if (v != tok) return -1;
+    }
+    return tok;
+}
+
 // RMSNorm of a 2-slab vector. Per lane u = -(x0^2 + x1^2) lies in [-32768, 0], so its high digit
 // round(u / 256) lies in [-128, 0] and fits int8: sum u = 256 * sum hi + sum lo (lo = byte 0 of u), two
 // ABCs on all-ones tiles. Each digit gets its own reads of x: a stream cannot wait.
@@ -744,6 +843,23 @@ void SmolCompiler::setup(int cache) {
         for (int i = 0; i < kKv; ++i) v[U(i)] = i / kHd == h / kGroup ? 1 : 0;
         sim_.mem(amask_.slices[0])[U(amask_.base + h)] = v;
     }
+    if (argmax) {   // argmax constants (see argmax_tail): East jvc_[0], jvc_[1], lq_, lr_ in four slices; West padw_, one_
+        auto cwords = [&](Buf b, const std::function<int(int, int)>& lane) {
+            for (int w = 0; w < b.n; ++w) {
+                Vector v{};
+                for (int i = 0; i < kLanes; ++i) v[U(i)] = b8(lane(w, i));
+                sim_.mem(b.slices[0])[U(b.base + w)] = v;
+            }
+            return b;
+        };
+        constexpr int kHalf = kVocabP / kLanes / 2;   // 77 vocab slabs per half
+        jvc_[0] = cwords(cnst(false, kHalf), [](int w, int) { return w - kHalf; });
+        jvc_[1] = cwords(cnst(false, kHalf, {&jvc_[0]}), [](int w, int) { return w; });
+        lq_ = cwords(cnst(false, 1, {&jvc_[0], &jvc_[1]}), [](int, int i) { return i / 64; });
+        lr_ = cwords(cnst(false, 1, {&jvc_[0], &jvc_[1], &lq_}), [](int, int i) { return i % 64; });
+        padw_ = cwords(cnst(true, 1), [](int, int i) { return (kVocabP / kLanes - 1) * kLanes + i >= kVocab ? 1 : 0; });
+        one_ = cwords(cnst(true, 1, {&padw_}), [](int, int) { return 1; });
+    }
     // Select codes: 2 (South-shifted) where i + w < 320, else 1 (North-shifted); every word in its own slice
     auto sel_word = [&](bool west, int w, std::vector<Buf>& dst) {
         std::vector<const Buf*> av;
@@ -946,7 +1062,36 @@ void SmolCompiler::finish(const Vec& x) {
     const Vec nf = norm("final norm", x, snet_.c_norm_f, 2);
     keep("nf", nf, nl);
     stage_ = "LM head";
-    for (int jv = 0; jv < kVocabP / kLanes; ++jv) {
+    if (argmax) {   // the logits go straight into the argmax's level-0 buffers
+        constexpr int kHalf = kVocabP / kLanes / 2;
+        lvl_n_ = {kHalf};
+        while (lvl_n_.back() > 1) lvl_n_.push_back((lvl_n_.back() + 1) / 2);   // 77 39 20 10 5 3 2 1
+        lvl_.assign(lvl_n_.size(), {});
+        for (std::size_t k = 0; k < lvl_n_.size(); ++k) {   // level k in bank k % 2: a round reads one bank, writes the other
+            lvl_[k][0] = act(true, 4, lvl_n_[k], {&one_}, static_cast<int>(k % 2));
+            lvl_[k][1] = act(false, 4, lvl_n_[k], {&jvc_[0], &jvc_[1], &lq_, &lr_}, static_cast<int>(k % 2));
+        }
+        gmax_ = act(true, 4, 1, {&lvl_[0][0]}, 0);   // read by "argmax key" with level 0 (bank 0) while it writes level 1 (bank 1)
+        lg_last_ = act(true, 4, 1);
+        tok_ = act(true, 4, 1);
+        for (int jv = 0; jv < kVocabP / kLanes; ++jv) {
+            Pipe P = pipe("head " + std::to_string(jv), 1);
+            const int a = abc(P, head_[U(jv)][0], rd(P, nf[0], jv % 2));
+            const int b = abc(P, head_[U(jv)][1], rd(P, nf[1], jv % 2));
+            const Buf dst = view(lvl_[0][jv / kHalf], jv % kHalf, 1);
+            if (jv + 1 < kVocabP / kLanes) {
+                wr32(P, vx(P, Opcode::VxmAdd, a, 4, b, 4, 4, 0), dst);
+                logit_buf_.push_back(dst);
+            } else {   // the last slab: the logits as they are (for the check), and with the padding lanes at -2^30
+                wr32(P, vx(P, Opcode::VxmAdd, a, 4, b, 4, 4, 0), lg_last_);
+                const int pad = vx(P, Opcode::VxmMul, rd_const(P, padw_), 1, -1, 0, 4, -(1 << 30));
+                wr32(P, vx(P, Opcode::VxmAdd, vx(P, Opcode::VxmAdd, a, 4, b, 4, 4, 0), 4, pad, 4, 4, 0), dst);
+                logit_buf_.push_back(lg_last_);
+            }
+            place(P);
+        }
+    }
+    for (int jv = 0; jv < (argmax ? 0 : kVocabP / kLanes); ++jv) {
         const Buf lg = act(true, 4, 1);
         Pipe P = pipe("head " + std::to_string(jv), 1);
         const int a = abc(P, head_[U(jv)][0], rd(P, nf[0], jv % 2));
@@ -957,6 +1102,11 @@ void SmolCompiler::finish(const Vec& x) {
     }
     for (const llama::StageStat& st : stages)
         if (st.name == "LM head") logits_end = std::max(logits_end, st.last);
+    if (argmax) {
+        argmax_tail();
+        for (const llama::StageStat& st : stages)
+            if (st.name == "argmax") token_end = std::max(token_end, st.last);
+    }
     if (std::getenv("LPU_TILEDBG")) {
         int cmax = 0, amax = 0;
         for (int g = 0; g < kMemSlices; ++g)
