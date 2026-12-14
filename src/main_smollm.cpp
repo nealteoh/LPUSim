@@ -1,11 +1,18 @@
 // main_smollm.cpp - one SmolLM-135M decode token at position C (a random KV cache of C tokens),
 // compiled into one program, simulated, and compared bit for bit with the golden model
 // (smollm_model.h). Prints the cycles per token and the per-operator breakdown summed over layers.
-//   smollm [--layers N] [--ctx C] [--seed S] [--token T] [--latency csv] [--no-reuse] [--csv ops.csv] [--break]
+//   smollm [--layers N] [--ctx C] [--seed S] [--token T] [--latency csv] [--no-reuse] [--csv ops.csv] [--break] [--no-argmax]
 //   smollm --prefill N [--chunk tc] [--reg W] ...   prefill (TTFT) of an N-token prompt from an empty cache,
 //          tc tokens per pass (tc divides 320, default 64); the time to the last token's logits
 // --break changes one row of weights of the golden model after the chip's MEM image is built, so the run must
 // end in MISMATCH (a check of the check).
+// The program ends with the on-chip argmax (the next token, checked against the golden logits' first
+// largest index); the decode time and the TTFT run to the cycle the token is written. --no-argmax ends
+// the program at the logits, as before.
+// --tie 1 / --tie 2 (a check of the argmax's tie rule): the embedding row of the winning token w is copied to
+// other vocab rows, so their logits equal the largest exactly. 1: rows w - 320 (same lane, an earlier slab),
+// w + 1 and 49151 (the last real lane), so the first, w - 320, must win; 2: rows w + 1, w + 320 and 49151, so w
+// must still win. (Every other row is unchanged, and only the input tokens' rows feed the layers.)
 // --no-reuse gives every activation its own MEM words (so every layer's intermediates can be
 // checked after the run); the default reuses the activation words of layer l - 2.
 #include <algorithm>
@@ -26,8 +33,8 @@ using namespace lpu::smol;
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    int layers = kLayers, ctx = 63, seed = 1, token = -1, prefill = 0, chunk = 64, reg = 0;
-    bool reuse = true, brk = false;
+    int layers = kLayers, ctx = 63, seed = 1, token = -1, prefill = 0, chunk = 64, reg = 0, tie = 0;
+    bool reuse = true, brk = false, amax = true;
     std::string csv = "../planning/instruction-timing-table.csv", out;
     for (int i = 1; i < argc; ++i) {
         auto val = [&](const char* f) { return !std::strcmp(argv[i], f) && i + 1 < argc; };
@@ -38,10 +45,12 @@ int main(int argc, char** argv) {
         else if (val("--prefill")) prefill = std::atoi(argv[++i]);
         else if (val("--chunk")) chunk = std::atoi(argv[++i]);
         else if (val("--reg")) reg = std::atoi(argv[++i]);
+        else if (val("--tie")) tie = std::atoi(argv[++i]);
         else if (val("--latency")) csv = argv[++i];
         else if (val("--csv")) out = argv[++i];
         else if (!std::strcmp(argv[i], "--no-reuse")) reuse = false;
         else if (!std::strcmp(argv[i], "--break")) brk = true;
+        else if (!std::strcmp(argv[i], "--no-argmax")) amax = false;
         else { std::fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (token < 0) token = (seed * 7919) % kVocab;
@@ -63,6 +72,21 @@ int main(int argc, char** argv) {
             gold = golden(net, token, true);
             std::printf("golden: %d layers, context %d, token %d (%.1f s)\n", layers, ctx, token, secs(t0));
         }
+        if (tie) {
+            const std::vector<std::int32_t>& gl = prefill > 0 ? pgold.logits : gold.logits;
+            const int w = static_cast<int>(std::max_element(gl.begin(), gl.begin() + kVocab) - gl.begin());
+            std::vector<int> rows = tie == 1 ? std::vector<int>{w - kLanes, w + 1, kVocab - 1} : std::vector<int>{w + 1, w + kLanes, kVocab - 1};
+            for (int r : rows) {
+                const bool input = r == token || std::find(prompt.begin(), prompt.end(), r) != prompt.end();
+                if (r < 0 || r >= kVocab || r == w || input) continue;
+                std::copy_n(net.embed.begin() + static_cast<long>(w) * kDp, kDp, net.embed.begin() + static_cast<long>(r) * kDp);
+            }
+            if (prefill > 0) pgold = golden_prefill(net, prompt, false, keep_from);
+            else gold = golden(net, token, false);
+            std::printf("tie %d: winner %d copied to rows", tie, w);
+            for (int r : rows) std::printf(" %d", r);
+            std::printf("\n");
+        }
         const Floorplan fp;
         LatencyTable lat;
         lat.load_csv(csv, nullptr);
@@ -79,6 +103,7 @@ int main(int argc, char** argv) {
             schp = std::make_unique<sched::Scheduler>(fp, lat);
             simp = std::make_unique<Simulator>(fp, lat);
             ccp = std::make_unique<SmolCompiler>(net, *simp, *schp, fp, reuse);
+            ccp->argmax = amax;
             if (prefill > 0) ccp->compile_prefill(prompt, chunk, reg);
             else ccp->compile(token);
             try {
@@ -108,6 +133,11 @@ int main(int argc, char** argv) {
         int checked = 0;
         const std::string bad = prefill > 0 ? cc.compare_prefill(pgold, sim, &checked) : cc.compare(gold, sim, &checked);
         const std::size_t wrong = prefill > 0 ? cc.wrong_logits(pgold.logits, sim) : cc.wrong_logits(gold, sim);
+        // the next token: the first index of the largest real logit (the padding lanes are not tokens)
+        const std::vector<std::int32_t>& gl = prefill > 0 ? pgold.logits : gold.logits;
+        const int want_tok = static_cast<int>(std::max_element(gl.begin(), gl.begin() + kVocab) - gl.begin());
+        const int got_tok = amax ? cc.read_token(sim) : want_tok;
+        const std::int64_t tend = amax ? cc.token_end : cc.logits_end;
 
         // per operator, summed over layers. adds = cycles by which the operator's stages move the end
         // of the program (stages overlap, so spans do not add up; adds do).
@@ -156,18 +186,21 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(sim.overflows));
         for (std::size_t i = 0; i < sim.violation_log.size() && i < 5; ++i) std::printf("  violation: %s\n", sim.violation_log[i].c_str());
         if (prefill > 0)
-            std::printf("TTFT: %.0f cycles = %.1f us at 1 GHz, %.0f prompt tokens/s\n", static_cast<double>(cc.logits_end),
-                        cc.logits_end / 1e3, prefill * 1e9 / static_cast<double>(cc.logits_end));
+            std::printf("TTFT: %.0f cycles = %.1f us at 1 GHz, %.0f prompt tokens/s\n", static_cast<double>(tend),
+                        tend / 1e3, prefill * 1e9 / static_cast<double>(tend));
         else
-            std::printf("decode token: %.0f cycles = %.1f us at 1 GHz, %.0f tokens/s\n", static_cast<double>(cc.logits_end),
-                        cc.logits_end / 1e3, 1e9 / static_cast<double>(cc.logits_end));
+            std::printf("decode token: %.0f cycles = %.1f us at 1 GHz, %.0f tokens/s\n", static_cast<double>(tend),
+                        tend / 1e3, 1e9 / static_cast<double>(tend));
+        if (amax)
+            std::printf("argmax: next token %d (golden %d), written at cycle %lld, %lld cycles after the logits\n", got_tok, want_tok,
+                        static_cast<long long>(cc.token_end), static_cast<long long>(cc.token_end - cc.logits_end));
         const double mb = 320.0 / 1e6;
         std::printf("MEM: %d tiles; weights %.1f MB, KV %.1f MB, constants %.2f MB, activation area %.2f MB, text %.2f MB "
                     "(%d Ifetches, %d late)\n",
                     cc.tiles_used, cc.weight_words * mb, cc.kv_words * mb, cc.aux_words * mb, cc.act_area_words() * mb,
                     cc.text_words * mb, ist.ifetches, ist.late);
         std::printf("intermediates: %d checked, wrong: %s\n", checked, bad.empty() ? "none" : bad.c_str());
-        const bool ok = bad.empty() && wrong == 0 && sim.violations == 0 && sim.underflows == 0 && sim.overflows == 0;
+        const bool ok = bad.empty() && wrong == 0 && got_tok == want_tok && sim.violations == 0 && sim.underflows == 0 && sim.overflows == 0;
         std::printf("logits: %zu of %d differ -> %s\n", wrong, kVocabP, ok ? "BIT-EXACT" : "MISMATCH");
         return ok ? 0 : 1;
     } catch (const std::exception& e) {

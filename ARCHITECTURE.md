@@ -240,14 +240,26 @@ written in the standard head layout and knows nothing of the mapping.
   buffers on disjoint slices, and the 9 masked q words are 3 group buffers read into one edge.
 * MEM: activations reuse two regions by layer parity (low words of the 8 slices per hemisphere next
   to the VXM); tiles get a base address per slice (`Tile::bases`), so no slice wastes words.
+* Argmax on chip (`argmax_tail`, after the LM head; `--no-argmax` ends at the logits): the next token is
+  the first index of the largest of the 49,152 real logits, as an int32 in every lane. The integer VXM
+  has add, sub, mul, max and convert but no compare or select, so it is two max trees. (1) G = the
+  largest logit: the 154 vocab slabs sit as 77 words West and 77 East (slab 153's 128 padding lanes at
+  -2^30); each round maxes the two and writes the first half of the result West and the second half
+  East (halves overlap by one word for an odd count, harmless for a max), 77 -> 39 -> ... -> 1, then
+  the SXM rotation tree over 320 lanes. (2) key = 2^30 max(logit - G, -1) - 320 (slab - 77), through
+  the same rounds; the lane's index is subtracted after them, then the rotation tree: the largest key
+  belongs to the smallest index holding G, so ties go to the first. token = 24,640 - that key. A round
+  reads one bank and writes the other (level k is in bank k % 2).
 * Checked: every intermediate still in MEM after the run (all of them with `--no-reuse`), the new K
-  row, V row and V^T tile of every layer, and all 49,280 logits. `--break` must end in MISMATCH.
+  row, V row and V^T tile of every layer, all 49,280 logits, and the next token against the golden
+  logits' first largest index (`--tie 1` / `--tie 2` copy the winner's embedding row to other rows,
+  so ties must resolve to the first). `--break` must end in MISMATCH.
 
 Prefill (`compile_prefill`, `smollm --prefill N --chunk tc`): the prompt from an empty cache, in passes
 of tc tokens (tc divides 320, so a pass stays inside one KV chunk); every pipeline carries tc tokens.
 * Per pass: embedding rows (one read per token into one edge), the 30 layers, K rows and staging rows
   of all tc tokens, the current chunk's V^T rebuilt once. After the last pass, the last token's final
-  norm and LM head, as in decode.
+  norm, LM head and argmax, as in decode (TTFT runs to the first generated token).
 * Attention, vector h tc + m = head h of token t0 + m, three sweeps over the K tiles (scores are
   recomputed, not stored): max (lane-wise VXM max across tiles, then four SXM pipelines rotating by
   w, 2w, 3w, 4w for w = 1, 5, 25, 125: a rigid pipeline of 9 tc vectors cannot use a shifter twice);

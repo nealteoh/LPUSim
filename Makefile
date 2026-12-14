@@ -22,6 +22,8 @@ test: build
 	cd src && "$(B)/tests" && "$(B)/tests_layers" && "$(B)/llama"
 	@cd src && out=$$("$(B)/smollm" --layers 2 --ctx 700 --no-reuse) || { printf '%s\n' "$$out" | tail -5; exit 1; }; \
 	  printf 'smollm (2 layers, context 700, every intermediate checked): '; printf '%s\n' "$$out" | tail -1
+	@cd src && out=$$("$(B)/smollm" --layers 2 --ctx 63 --tie 1) || { printf '%s\n' "$$out" | tail -5; exit 1; }; \
+	  printf 'smollm argmax (tied largest logits, the first index must win): '; printf '%s\n' "$$out" | tail -1
 	@cd src && out=$$("$(B)/smollm" --layers 1 --prefill 128 --no-reuse) || { printf '%s\n' "$$out" | tail -5; exit 1; }; \
 	  printf 'smollm prefill (1 layer, 128 tokens in 2 passes, every intermediate checked): '; printf '%s\n' "$$out" | tail -1
 	@cd src && out=$$("$(B)/smollm" --layers 2 --prefill 400) || { printf '%s\n' "$$out" | tail -5; exit 1; }; \

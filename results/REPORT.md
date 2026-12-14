@@ -290,23 +290,23 @@ Each operator handles one vector, so it adds about its pipeline depth, and 79% o
 
 ## SmolLM-135M decode token (`smollm`, `results/smollm_decode.csv`)
 
-One decode token of SmolLM-135M runs as one scheduled program: embedding row, all 30 layers and the LM head, with every VXM and SXM step included. The shapes are the real ones: d 576, 9 query heads and 3 KV heads of 64 (GQA), FFN 1536, vocab 49152 with the LM head tied to the embedding, all padded to 320-lane slabs. The weights are random int8, and the KV cache of the C earlier tokens is random int8 preloaded into MEM. Every run below is bit-exact against an independent integer golden model (`src/smollm_model.h`) with 0 violations. `planning/smollm-plan.md` has the mapping.
+One decode token of SmolLM-135M runs as one scheduled program: embedding row, all 30 layers, the LM head and the argmax that picks the next token, with every VXM and SXM step included. A token's time runs to the cycle the next token's index is written to MEM. The shapes are the real ones: d 576, 9 query heads and 3 KV heads of 64 (GQA), FFN 1536, vocab 49152 with the LM head tied to the embedding, all padded to 320-lane slabs. The weights are random int8, and the KV cache of the C earlier tokens is random int8 preloaded into MEM. Every run below is bit-exact against an independent integer golden model (`src/smollm_model.h`) with 0 violations. `planning/smollm-plan.md` has the mapping.
 
 | context C (cached tokens) | cycles per token | us @ 1 GHz | tokens/s @ 1 GHz | tiles | KV cache (MB) |
 |---:|---:|---:|---:|---:|---:|
-| 63 | 76,051 | 76.1 | 13,149 | 1781 | 9.2 |
-| 319 | 76,026 | 76.0 | 13,153 | 1781 | 9.2 |
-| 639 | 79,897 | 79.9 | 12,516 | 1841 | 15.4 |
-| 959 | 81,980 | 82.0 | 12,198 | 1901 | 21.5 |
-| 1,279 | 84,134 | 84.1 | 11,886 | 1961 | 27.6 |
-| 1,599 | 86,121 | 86.1 | 11,612 | 2021 | 33.8 |
-| 1,919 | 89,012 | 89.0 | 11,234 | 2081 | 39.9 |
-| 2,047 | 91,332 | 91.3 | 10,949 | 2141 | 46.1 |
-| 2,239 | 91,330 | 91.3 | 10,949 | 2141 | 46.1 |
+| 63 | 77,807 | 77.8 | 12,852 | 1781 | 9.2 |
+| 319 | 77,782 | 77.8 | 12,856 | 1781 | 9.2 |
+| 639 | 81,779 | 81.8 | 12,228 | 1841 | 15.4 |
+| 959 | 83,886 | 83.9 | 11,921 | 1901 | 21.5 |
+| 1,279 | 86,009 | 86.0 | 11,627 | 1961 | 27.6 |
+| 1,599 | 88,056 | 88.1 | 11,356 | 2021 | 33.8 |
+| 1,919 | 90,878 | 90.9 | 11,004 | 2081 | 39.9 |
+| 2,047 | 93,276 | 93.3 | 10,721 | 2141 | 46.1 |
+| 2,239 | 93,274 | 93.3 | 10,721 | 2141 | 46.1 |
 
-* The largest context that fits is C = 2,239 (2,240 tokens with the new one), more than SmolLM's own 2,048. The next token needs an 8th 320-token KV chunk, and that run stops with MEM full. At C = 2,239, MEM holds weights 173.2 MB (1,688 tiles with padding), KV 46.1 MB, and instruction text 0.82 MB, plus a 4.6 MB area for activations and constants.
-* A token costs 76,051 cycles at C = 63 and 91,330 at C = 2,239. The cost steps up per 320-token KV chunk, not per token, because a K or V^T tile always holds 320 tokens: each extra chunk adds about 2,546 cycles (one more K tile and V^T tile per layer, with their score, exp and A.V pipelines). Nothing outside attention depends on the context.
-* Each token streams all 173.2 MB of weight tiles from MEM, which is 1.9 TB/s at 91,330 cycles per token. That is far below what MEM can deliver, so one decode token is bound by latency: 30 layers of dependent pipelines, each moving one vector.
+* The largest context that fits is C = 2,239 (2,240 tokens with the new one), more than SmolLM's own 2,048. The next token needs an 8th 320-token KV chunk, and that run stops with MEM full. At C = 2,239, MEM holds weights 173.2 MB (1,688 tiles with padding), KV 46.1 MB, and instruction text 0.83 MB, plus a 4.6 MB area for activations and constants.
+* A token costs 77,807 cycles at C = 63 and 93,274 at C = 2,239. The cost steps up per 320-token KV chunk, not per token, because a K or V^T tile always holds 320 tokens: each extra chunk adds about 2,578 cycles (one more K tile and V^T tile per layer, with their score, exp and A.V pipelines). Nothing outside attention depends on the context.
+* Each token streams all 173.2 MB of weight tiles from MEM, which is 1.9 TB/s at 93,274 cycles per token. That is far below what MEM can deliver, so one decode token is bound by latency: 30 layers of dependent pipelines, each moving one vector.
 
 Per operator at C = 2,047, summed over the 30 layers (`results/smollm_ops_c2047.csv`). *adds* sums to the cycles per token; *depth* is the operator's deepest pipeline in one layer.
 
@@ -316,8 +316,8 @@ Per operator at C = 2,047, summed over the 30 layers (`results/smollm_ops_c2047.
 | norm1 | 4,760 | 5% | 60 | 690 | 0 | 60 | 164 |
 | q,k,v | 6,760 | 7% | 300 | 450 | 0 | 300 | 175 |
 | rope | 2,976 | 3% | 120 | 870 | 0 | 30 | 158 |
-| V^T | 7,911 | 9% | 5,760 | 5,760 | 0 | 30 | 166 |
-| scores+max | 18,905 | 21% | 1,890 | 7,020 | 13,230 | 210 | 704 |
+| V^T | 7,911 | 8% | 5,760 | 5,760 | 0 | 30 | 166 |
+| scores+max | 18,905 | 20% | 1,890 | 7,020 | 13,230 | 210 | 704 |
 | softmax | 14,523 | 16% | 3,780 | 31,050 | 0 | 60 | 156 |
 | A.V | 4,659 | 5% | 1,890 | 2,430 | 0 | 210 | 144 |
 | merge,o | 5,458 | 6% | 180 | 630 | 0 | 180 | 142 |
@@ -326,25 +326,28 @@ Per operator at C = 2,047, summed over the 30 layers (`results/smollm_ops_c2047.
 | SwiGLU | 929 | 1% | 0 | 1,350 | 0 | 0 | 33 |
 | down | 6,440 | 7% | 300 | 480 | 0 | 300 | 140 |
 | final norm | 158 | 0% | 2 | 23 | 0 | 2 | 164 |
-| LM head | 3,590 | 4% | 308 | 154 | 0 | 308 | 134 |
+| LM head | 3,781 | 4% | 308 | 157 | 0 | 308 | 136 |
+| argmax | 1,753 | 2% | 0 | 1,437 | 98 | 0 | 596 |
 
-The largest operator is scores+max (21%). Its depth comes from the softmax maximum: a rotation tree over 320 lanes on the SXMs, five round trips per layer. V^T costs 192 ABCs per layer per token, because the new token's V entries land in one lane of every V^T row, so the rows are rebuilt from a token-major staging tile.
+The largest operator is scores+max (20%). Its depth comes from the softmax maximum: a rotation tree over 320 lanes on the SXMs, five round trips per layer. V^T costs 192 ABCs per layer per token, because the new token's V entries land in one lane of every V^T row, so the rows are rebuilt from a token-major staging tile.
+
+* **Argmax on chip.** The next token is the first index of the largest of the 49,152 real logits, checked against the golden logits on every run. It adds 1,753 cycles after the last logit (1.9% of the token at C = 2,239). The VXM has no integer compare or select, so it is two max trees: the largest logit G (a lane-wise max over the 154 vocab slabs in 7 rounds, then the SXM rotation tree over 320 lanes), then the same over the key 2^30 max(logit - G, -1) - index, which is largest at the smallest index that holds G. `make test` checks ties (`smollm --tie 1`).
 
 ### Prefill (TTFT, `results/smollm_prefill.csv`)
 
-The prompt runs as one program too: N tokens from an empty KV cache, in passes of tc tokens (tc divides 320). Each pass runs all 30 layers on its tc tokens, with every pipeline carrying tc tokens at once, and writes their K rows and V^T columns into the cache. The next pass attends to them under a causal mask. TTFT is the cycle the last token's logits are written. Every run is bit-exact against the golden prefill model, including the whole KV cache it leaves behind, with 0 violations.
+The prompt runs as one program too: N tokens from an empty KV cache, in passes of tc tokens (tc divides 320). Each pass runs all 30 layers on its tc tokens, with every pipeline carrying tc tokens at once, and writes their K rows and V^T columns into the cache. The next pass attends to them under a causal mask. TTFT is the cycle the first generated token (the on-chip argmax of the last prompt token's logits) is written. Every run is bit-exact against the golden prefill model, including the whole KV cache it leaves behind, with 0 violations.
 
 | prompt N | tokens per pass | passes | TTFT (cycles) | us @ 1 GHz | prompt tokens/s @ 1 GHz | KV (MB) | activations (MB) | text (MB) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 64 | 40 | 2 | 355,286 | 355.3 | 180,137 | 9.2 | 18.19 | 1.54 |
-| 128 | 40 | 4 | 707,735 | 707.7 | 180,859 | 9.2 | 18.19 | 3.12 |
-| 320 | 40 | 8 | 1,593,995 | 1,594.0 | 200,753 | 9.2 | 18.19 | 6.40 |
-| 320 | 64 | 5 | 1,355,190 | 1,355.2 | 236,129 | 9.2 | 27.53 | 4.05 |
-| 640 | 32 | 20 | 3,958,459 | 3,958.5 | 161,679 | 15.4 | 15.07 | 16.25 |
-| 640 | 40 | 16 | 3,604,995 | 3,605.0 | 177,531 | 15.4 | 18.19 | 13.36 |
+| 64 | 40 | 2 | 357,171 | 357.2 | 179,186 | 9.2 | 18.19 | 1.55 |
+| 128 | 40 | 4 | 709,668 | 709.7 | 180,366 | 9.2 | 18.19 | 3.12 |
+| 320 | 40 | 8 | 1,595,686 | 1,595.7 | 200,541 | 9.2 | 18.19 | 6.40 |
+| 320 | 64 | 5 | 1,356,950 | 1,357.0 | 235,823 | 9.2 | 27.53 | 4.06 |
+| 640 | 32 | 20 | 3,960,113 | 3,960.1 | 161,612 | 15.4 | 15.07 | 16.25 |
+| 640 | 40 | 16 | 3,606,888 | 3,606.9 | 177,438 | 15.4 | 18.19 | 13.36 |
 
-* The largest prompt that fits is 640 tokens (TTFT 3,604,995 cycles = 3.60 ms with 40 tokens per pass); 720 does not. What runs out is MEM for instruction text: the program has no loops, so every pass carries its own copy of all 30 layers' instructions (13.36 MB at 640 tokens). Larger passes need less text but a larger activation area (about 19 x tc words per bank and region), so tc = 40 fits where 64 does not.
+* The largest prompt that fits is 640 tokens (TTFT 3,606,888 cycles = 3.61 ms with 40 tokens per pass); 720 does not. What runs out is MEM for instruction text: the program has no loops, so every pass carries its own copy of all 30 layers' instructions (13.36 MB at 640 tokens). Larger passes need less text but a larger activation area (about 19 x tc words per bank and region), so tc = 40 fits where 64 does not.
 * The time is not the matrix work. The softmax maximum over a K tile's 320 lanes runs on the SXMs as four pipelines of 9 x tc vectors per layer and pass (rotations by w, 2w, 3w, 4w for w = 1, 5, 25, 125), so scores+max is the largest operator. The scores are computed three times, for the maximum, the sum and A.V, because storing them would cost 9 x tc int32 words per K tile.
 * Largest operators at N = 640 (`results/smollm_ops_prefill640.csv`): scores+max 36%, softmax 16%, A.V 13%.
 
-Not modeled: the argmax on the logits, the host round trip, and real SmolLM weights.
+Not modeled: the host round trip, and real SmolLM weights.

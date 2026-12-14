@@ -117,11 +117,13 @@ runs in 6,374 cycles and matches its integer reference bit for bit (`make llama`
 
 One decode token of SmolLM-135M (d 576, 30 layers, 9 query and 3 KV heads of 64, FFN 1536, vocab
 49152, tied embeddings) runs as one scheduled program, bit-exact against an integer golden model,
-with random int8 weights and a random KV cache. It costs 76,051 cycles at context 63 and 91,332 at
-context 2,047 (76 to 91 us at 1 GHz). The largest context that fits on one chip is 2,240 tokens, with
-173 MB of weight tiles and 46 MB of KV cache. Prefill (`smollm --prefill N --chunk tc`) runs a prompt
-from an empty cache as one program, in passes of tc tokens, also bit-exact: TTFT is 1.59 ms for 320
-tokens and 3.60 ms for 640, the longest prompt that fits (instruction text runs out of MEM first).
+with random int8 weights and a random KV cache. The program ends with the on-chip argmax, so a token's
+time runs to the cycle the next token is written: 77,807 cycles at context 63 and 93,276 at context
+2,047 (78 to 93 us at 1 GHz), of which the argmax is 1,753. The largest context that fits on one chip is
+2,240 tokens, with 173 MB of weight tiles and 46 MB of KV cache. Prefill (`smollm --prefill N --chunk tc`)
+runs a prompt from an empty cache as one program, in passes of tc tokens, also bit-exact: TTFT (to the
+first generated token) is 1.60 ms for 320 tokens and 3.61 ms for 640, the longest prompt that fits
+(instruction text runs out of MEM first).
 Mapping: `planning/smollm-plan.md`; numbers and the per-operator tables: `results/REPORT.md`.
 
 ## Reproduce everything (one command)

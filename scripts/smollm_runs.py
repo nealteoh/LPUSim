@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SmolLM-135M decode runs: one token as one scheduled program, all 30 layers, bit-exact.
+"""SmolLM-135M decode runs: one token as one scheduled program, all 30 layers and the on-chip argmax, bit-exact.
 
     python3 scripts/smollm_runs.py --bin build/smollm       (or: make smollm)
 
@@ -69,15 +69,16 @@ def main():
         mem = re.search(r"MEM: (\d+) tiles; weights ([\d.]+) MB, KV ([\d.]+) MB, constants ([\d.]+) MB, activation area ([\d.]+) MB, "
                         r"text ([\d.]+) MB \((\d+) Ifetches", text)
         tot = re.search(r"(\d+) ABC, (\d+) instructions, (\d+) violations", text)
-        if rc != 0 or not m or not mem or not tot or "BIT-EXACT" not in text or tot.group(3) != "0":
+        am = re.search(r"argmax: next token (\d+) \(golden (\d+)\).*, (\d+) cycles after the logits", text)
+        if rc != 0 or not m or not mem or not tot or not am or "BIT-EXACT" not in text or tot.group(3) != "0":
             sys.exit(f"error: smollm --ctx {ctx} failed:\n" + "\n".join(text.splitlines()[-6:]))
         cyc = int(m.group(1))
         rows.append([ctx, cyc, f"{cyc / 1e3:.1f}", f"{1e9 / cyc:.0f}", mem.group(1), mem.group(2), mem.group(3),
-                     mem.group(6), mem.group(7), tot.group(1), tot.group(2), "bit-exact"])
+                     mem.group(6), mem.group(7), tot.group(1), tot.group(2), "bit-exact", am.group(3)])
     with open(os.path.join(a.results, "smollm_decode.csv"), "w", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(["context", "cycles", "us_at_1GHz", "tokens_per_s", "tiles", "weights_MB", "kv_MB", "text_MB", "ifetches",
-                    "abc", "instructions", "check"])
+                    "abc", "instructions", "check", "argmax_cycles"])
         w.writerows(rows)
     for r in rows:
         print(f"context {r[0]:>5}: {r[1]:>6} cycles per token ({r[3]} tokens/s at 1 GHz), {r[4]} tiles, KV {r[6]} MB")
@@ -93,16 +94,17 @@ def main():
         mem = re.search(r"MEM: (\d+) tiles; weights ([\d.]+) MB, KV ([\d.]+) MB, constants ([\d.]+) MB, activation area ([\d.]+) MB, "
                         r"text ([\d.]+) MB \((\d+) Ifetches", text)
         tot = re.search(r"(\d+) ABC, (\d+) instructions, (\d+) violations", text)
-        if rc != 0 or not m or not mem or not tot or "BIT-EXACT" not in text or tot.group(3) != "0":
+        am = re.search(r"argmax: next token (\d+) \(golden (\d+)\).*, (\d+) cycles after the logits", text)
+        if rc != 0 or not m or not mem or not tot or not am or "BIT-EXACT" not in text or tot.group(3) != "0":
             sys.exit(f"error: smollm --prefill {n} --chunk {tc} failed:\n" + "\n".join(text.splitlines()[-6:]))
         cyc = int(m.group(1))
         prow.append([n, tc, -(-n // tc), cyc, f"{cyc / 1e3:.1f}", f"{n * 1e9 / cyc:.0f}", mem.group(1), mem.group(3), mem.group(4),
-                     mem.group(5), mem.group(6), mem.group(7), tot.group(1), tot.group(2), "bit-exact"])
+                     mem.group(5), mem.group(6), mem.group(7), tot.group(1), tot.group(2), "bit-exact", am.group(3)])
     prow.sort(key=lambda r: (r[0], r[1]))
     with open(os.path.join(a.results, "smollm_prefill.csv"), "w", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(["prompt", "chunk", "passes", "cycles", "us_at_1GHz", "prompt_tokens_per_s", "tiles", "kv_MB", "constants_MB",
-                    "activation_area_MB", "text_MB", "ifetches", "abc", "instructions", "check"])
+                    "activation_area_MB", "text_MB", "ifetches", "abc", "instructions", "check", "argmax_cycles"])
         w.writerows(prow)
     for r in prow:
         print(f"prefill {r[0]:>4} tokens, {r[1]} per pass: TTFT {r[3]:>8} cycles ({r[5]} prompt tokens/s at 1 GHz), text {r[10]} MB")

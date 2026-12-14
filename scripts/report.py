@@ -289,8 +289,9 @@ def smollm_section(R, w):
     ops_path = os.path.join(R, f"smollm_ops_c{2047 if 2047 in by else cmax}.csv")
     w("## SmolLM-135M decode token (`smollm`, `results/smollm_decode.csv`)")
     w("")
-    w("One decode token of SmolLM-135M runs as one scheduled program: embedding row, all 30 layers and the LM "
-      "head, with every VXM and SXM step included. The shapes are the real ones: d 576, 9 query heads and 3 KV "
+    w("One decode token of SmolLM-135M runs as one scheduled program: embedding row, all 30 layers, the LM "
+      "head and the argmax that picks the next token, with every VXM and SXM step included. A token's time runs "
+      "to the cycle the next token's index is written to MEM. The shapes are the real ones: d 576, 9 query heads and 3 KV "
       "heads of 64 (GQA), FFN 1536, vocab 49152 with the LM head tied to the embedding, all padded to 320-lane "
       "slabs. The weights are random int8, and the KV cache of the C earlier tokens is random int8 preloaded "
       "into MEM. Every run below is bit-exact against an independent integer golden model "
@@ -335,9 +336,18 @@ def smollm_section(R, w):
           "from the softmax maximum: a rotation tree over 320 lanes on the SXMs, five round trips per layer. "
           "V^T costs 192 ABCs per layer per token, because the new token's V entries land in one lane of every "
           "V^T row, so the rows are rebuilt from a token-major staging tile.")
+    if "argmax_cycles" in big:
+        w("")
+        w(f"* **Argmax on chip.** The next token is the first index of the largest of the 49,152 real logits, checked "
+          f"against the golden logits on every run. It adds {int(big['argmax_cycles']):,} cycles after the last logit "
+          f"({100 * int(big['argmax_cycles']) / int(big['cycles']):.1f}% of the token at C = {cmax:,}). The VXM has no "
+          "integer compare or select, so it is two max trees: the largest logit G (a lane-wise max over the 154 vocab "
+          "slabs in 7 rounds, then the SXM rotation tree over 320 lanes), then the same over the key "
+          "2^30 max(logit - G, -1) - index, which is largest at the smallest index that holds G. "
+          "`make test` checks ties (`smollm --tie 1`).")
     w("")
     prefill_section(R, w)
-    w("Not modeled: the argmax on the logits, the host round trip, and real SmolLM weights.")
+    w("Not modeled: the host round trip, and real SmolLM weights.")
     w("")
 
 
@@ -354,7 +364,7 @@ def prefill_section(R, w):
     w("The prompt runs as one program too: N tokens from an empty KV cache, in passes of tc tokens (tc divides "
       "320). Each pass runs all 30 layers on its tc tokens, with every pipeline carrying tc tokens at once, and "
       "writes their K rows and V^T columns into the cache. The next pass attends to them under a causal mask. TTFT is the "
-      "cycle the last token's logits are written. Every run is bit-exact against the golden prefill model, "
+      "cycle the first generated token (the on-chip argmax of the last prompt token's logits) is written. Every run is bit-exact against the golden prefill model, "
       "including the whole KV cache it leaves behind, with 0 violations.")
     w("")
     w("| prompt N | tokens per pass | passes | TTFT (cycles) | us @ 1 GHz | prompt tokens/s @ 1 GHz | KV (MB) | activations (MB) | text (MB) |")

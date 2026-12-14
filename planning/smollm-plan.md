@@ -44,6 +44,10 @@ fp32 nonlinearities, every rounding defined. Two things are new:
   pipeline, with int32 partial sums in MEM where an output needs 5 input slabs (down).
 * LM head: 154 x 2 tiles of the tied embedding; int32 logits to MEM. The token's embedding row
   is read from those same tiles.
+* Argmax on chip (added 14 Dec 2026): two max trees, since the VXM has no compare or select. The
+  largest logit G, then the largest of 2^30 max(logit - G, -1) - index, which is the first index
+  holding G. ARCHITECTURE.md section 10 has the details. A decode token and TTFT now run to the
+  cycle the next token is written.
 
 ## Memory
 
@@ -91,5 +95,4 @@ fp32 nonlinearities, every rounding defined. Two things are new:
 
 ## Later
 
-Real SmolLM weights (export from Hugging Face like `scripts/llama_ref_check.py`), on-chip argmax,
-and cheaper V^T upkeep (192 ABCs per layer per token is the price of the staging-tile transpose).
+Real SmolLM weights (export from Hugging Face like `scripts/llama_ref_check.py`), and cheaper V^T upkeep (192 ABCs per layer per token is the price of the staging-tile transpose).
