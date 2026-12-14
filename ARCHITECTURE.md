@@ -255,6 +255,9 @@ written in the standard head layout and knows nothing of the mapping.
   buffers on disjoint slices, and the 9 masked q words are 3 group buffers read into one edge.
 * MEM: activations reuse two regions by layer parity (low words of the 8 slices per hemisphere next
   to the VXM); tiles get a base address per slice (`Tile::bases`), so no slice wastes words.
+* A V^T tile stores only its 192 used rows (12 of 20 words per slice, a short tile). LW reads the 12
+  words, then words 0 .. 7 again as rows 192 .. 319; those A.V output lanes are zeroed by the lane mask.
+  20% less KV MEM, the same cycles; decode fits all 8 KV chunks (context 2,559).
 * Checked: every intermediate still in MEM after the run (all of them with `--no-reuse`), the new K
   row, V row and V^T tile of every layer, and all 49,280 logits. `--break` must end in MISMATCH.
 
@@ -272,7 +275,12 @@ of tc tokens (tc divides 320, so a pass stays inside one KV chunk); every pipeli
   tile slices.
 * A pipeline that reads one buffer while it writes another on the same slices for tc cycles needs them
   in different banks (x / x1 / x2 are forced to opposite banks), and KV tiles stay out of the
-  activation slices. A program of millions of cycles can leave an IQ idle for more than 2 x 65535
+  activation slices.
+* Prefill frees each activation buffer after its last reader (`free_act`); `act` allocates first fit
+  inside the region, so a region needs about 9 tc words per bank (the 9-head attention output), not 19
+  tc. If MEM still runs short, `main_smollm` compiles again with attention one KV group (3 heads) at a
+  time (`attn_groups`, `--attn-groups 3`): its int32 buffers shrink from 9 tc to 3 tc words, but the
+  groups share them and run one after another (about a third more attention time). A program of millions of cycles can leave an IQ idle for more than 2 x 65535
   cycles; the Ifetch planner then budgets the extra NOPs (`IfetchOptions::fetch_reserve`).
 * Checked: the whole KV cache (K rows, V^T columns of the prompt), the last pass's intermediates (all
   passes' with `--no-reuse`), and all 49,280 logits of the last token.

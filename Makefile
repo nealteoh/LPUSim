@@ -24,6 +24,8 @@ test: build
 	  printf 'smollm (2 layers, context 700, every intermediate checked): '; printf '%s\n' "$$out" | tail -1
 	@cd src && out=$$("$(B)/smollm" --layers 1 --prefill 128 --no-reuse) || { printf '%s\n' "$$out" | tail -5; exit 1; }; \
 	  printf 'smollm prefill (1 layer, 128 tokens in 2 passes, every intermediate checked): '; printf '%s\n' "$$out" | tail -1
+	@cd src && out=$$("$(B)/smollm" --layers 1 --prefill 128 --no-reuse --attn-groups 3) || { printf '%s\n' "$$out" | tail -5; exit 1; }; \
+	  printf 'smollm prefill, attention one KV group at a time (1 layer, 128 tokens, every intermediate checked): '; printf '%s\n' "$$out" | tail -1
 	@cd src && out=$$("$(B)/smollm" --layers 2 --prefill 400) || { printf '%s\n' "$$out" | tail -5; exit 1; }; \
 	  printf 'smollm prefill (2 layers, 400 tokens over 2 KV chunks): '; printf '%s\n' "$$out" | tail -1
 	@cd src && out=$$("$(B)/smollm" --layers 2 --prefill 400 --periodic) || { printf '%s\n' "$$out" | tail -5; exit 1; }; \
@@ -83,7 +85,7 @@ memmap: build
 # largest that fits; and prefill (TTFT) of prompts up to the largest that fits, plus periodic prefill
 # (pass bodies share instruction text). Writes results/smollm_decode.csv,
 # results/smollm_ops_c{63,2047}.csv, results/smollm_prefill.csv, results/smollm_prefill_periodic.csv and
-# results/smollm_ops_prefill640.csv (a few minutes: the 640-token prefills are the longest runs).
+# results/smollm_ops_prefill960.csv (about 20 minutes: the 960-token prefill is the longest run).
 smollm: build
 	"$(PY)" -I scripts/smollm_runs.py --bin "$(B)/smollm"
 

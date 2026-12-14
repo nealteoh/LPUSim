@@ -294,41 +294,42 @@ One decode token of SmolLM-135M runs as one scheduled program: embedding row, al
 
 | context C (cached tokens) | cycles per token | us @ 1 GHz | tokens/s @ 1 GHz | tiles | KV cache (MB) |
 |---:|---:|---:|---:|---:|---:|
-| 63 | 76,051 | 76.1 | 13,149 | 1781 | 9.2 |
-| 319 | 76,026 | 76.0 | 13,153 | 1781 | 9.2 |
-| 639 | 79,897 | 79.9 | 12,516 | 1841 | 15.4 |
-| 959 | 81,980 | 82.0 | 12,198 | 1901 | 21.5 |
-| 1,279 | 84,134 | 84.1 | 11,886 | 1961 | 27.6 |
-| 1,599 | 86,121 | 86.1 | 11,612 | 2021 | 33.8 |
-| 1,919 | 89,012 | 89.0 | 11,234 | 2081 | 39.9 |
-| 2,047 | 91,332 | 91.3 | 10,949 | 2141 | 46.1 |
-| 2,239 | 91,330 | 91.3 | 10,949 | 2141 | 46.1 |
+| 63 | 76,153 | 76.2 | 13,131 | 1781 | 8.0 |
+| 319 | 76,115 | 76.1 | 13,138 | 1781 | 8.0 |
+| 639 | 80,222 | 80.2 | 12,465 | 1841 | 12.9 |
+| 959 | 82,480 | 82.5 | 12,124 | 1901 | 17.8 |
+| 1,279 | 84,766 | 84.8 | 11,797 | 1961 | 22.7 |
+| 1,599 | 86,419 | 86.4 | 11,572 | 2021 | 27.6 |
+| 1,919 | 88,981 | 89.0 | 11,238 | 2081 | 32.6 |
+| 2,047 | 91,493 | 91.5 | 10,930 | 2141 | 37.5 |
+| 2,239 | 91,486 | 91.5 | 10,931 | 2141 | 37.5 |
+| 2,559 | 93,527 | 93.5 | 10,692 | 2201 | 42.4 |
 
-* The largest context that fits is C = 2,239 (2,240 tokens with the new one), more than SmolLM's own 2,048. The next token needs an 8th 320-token KV chunk, and that run stops with MEM full. At C = 2,239, MEM holds weights 173.2 MB (1,688 tiles with padding), KV 46.1 MB, and instruction text 0.82 MB, plus a 4.6 MB area for activations and constants.
-* A token costs 76,051 cycles at C = 63 and 91,330 at C = 2,239. The cost steps up per 320-token KV chunk, not per token, because a K or V^T tile always holds 320 tokens: each extra chunk adds about 2,546 cycles (one more K tile and V^T tile per layer, with their score, exp and A.V pipelines). Nothing outside attention depends on the context.
-* Each token streams all 173.2 MB of weight tiles from MEM, which is 1.9 TB/s at 91,330 cycles per token. That is far below what MEM can deliver, so one decode token is bound by latency: 30 layers of dependent pipelines, each moving one vector.
+* The largest context that fits is C = 2,559 (2,560 tokens with the new one), more than SmolLM's own 2,048. The next token needs KV chunk 9 (320 tokens each), and that run runs out of MEM. A V^T tile stores only its 192 used rows (the 3 KV heads of 64), 12 of 20 words per slice; the rows past 192 read back as rows 0 .. 127, and the lane mask after A.V zeroes those output lanes. At C = 2,559, MEM holds weights 173.2 MB (1,688 tiles with padding), KV 42.4 MB, and instruction text 0.89 MB, plus a 4.6 MB area for activations and constants.
+* A token costs 76,153 cycles at C = 63 and 93,527 at C = 2,559. The cost steps up per 320-token KV chunk, not per token, because a K or V^T tile always holds 320 tokens: each extra chunk adds about 2,482 cycles (one more K tile and V^T tile per layer, with their score, exp and A.V pipelines). Nothing outside attention depends on the context.
+* Each token streams all 173.2 MB of weight tiles from MEM, which is 1.9 TB/s at 93,527 cycles per token. That is far below what MEM can deliver, so one decode token is bound by latency: 30 layers of dependent pipelines, each moving one vector.
 
 Per operator at C = 2,047, summed over the 30 layers (`results/smollm_ops_c2047.csv`). *adds* sums to the cycles per token; *depth* is the operator's deepest pipeline in one layer.
 
 | operator | adds (cycles) | share | ABC | VXM ops | SXM ops | tiles loaded | depth |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| embed | 41 | 0% | 0 | 0 | 0 | 0 | 40 |
-| norm1 | 4,760 | 5% | 60 | 690 | 0 | 60 | 164 |
-| q,k,v | 6,760 | 7% | 300 | 450 | 0 | 300 | 175 |
-| rope | 2,976 | 3% | 120 | 870 | 0 | 30 | 158 |
-| V^T | 7,911 | 9% | 5,760 | 5,760 | 0 | 30 | 166 |
-| scores+max | 18,905 | 21% | 1,890 | 7,020 | 13,230 | 210 | 704 |
+| embed | 28 | 0% | 0 | 0 | 0 | 0 | 27 |
+| norm1 | 4,758 | 5% | 60 | 690 | 0 | 60 | 164 |
+| q,k,v | 6,575 | 7% | 300 | 450 | 0 | 300 | 173 |
+| rope | 3,038 | 3% | 120 | 870 | 0 | 30 | 168 |
+| V^T | 8,148 | 9% | 5,760 | 5,760 | 0 | 30 | 166 |
+| scores+max | 18,450 | 20% | 1,890 | 7,020 | 13,230 | 210 | 704 |
 | softmax | 14,523 | 16% | 3,780 | 31,050 | 0 | 60 | 156 |
-| A.V | 4,659 | 5% | 1,890 | 2,430 | 0 | 210 | 144 |
-| merge,o | 5,458 | 6% | 180 | 630 | 0 | 180 | 142 |
+| A.V | 4,750 | 5% | 1,890 | 2,430 | 0 | 210 | 144 |
+| merge,o | 5,472 | 6% | 180 | 630 | 0 | 180 | 142 |
 | norm2 | 4,780 | 5% | 60 | 690 | 0 | 60 | 163 |
-| gate,up | 9,442 | 10% | 600 | 900 | 0 | 600 | 139 |
+| gate,up | 9,448 | 10% | 600 | 900 | 0 | 600 | 139 |
 | SwiGLU | 929 | 1% | 0 | 1,350 | 0 | 0 | 33 |
-| down | 6,440 | 7% | 300 | 480 | 0 | 300 | 140 |
+| down | 6,471 | 7% | 300 | 480 | 0 | 300 | 140 |
 | final norm | 158 | 0% | 2 | 23 | 0 | 2 | 164 |
-| LM head | 3,590 | 4% | 308 | 154 | 0 | 308 | 134 |
+| LM head | 3,965 | 4% | 308 | 154 | 0 | 308 | 134 |
 
-The largest operator is scores+max (21%). Its depth comes from the softmax maximum: a rotation tree over 320 lanes on the SXMs, five round trips per layer. V^T costs 192 ABCs per layer per token, because the new token's V entries land in one lane of every V^T row, so the rows are rebuilt from a token-major staging tile.
+The largest operator is scores+max (20%). Its depth comes from the softmax maximum: a rotation tree over 320 lanes on the SXMs, five round trips per layer. V^T costs 192 ABCs per layer per token, because the new token's V entries land in one lane of every V^T row, so the rows are rebuilt from a token-major staging tile.
 
 ### Prefill (TTFT, `results/smollm_prefill.csv`)
 
@@ -336,16 +337,18 @@ The prompt runs as one program too: N tokens from an empty KV cache, in passes o
 
 | prompt N | tokens per pass | passes | TTFT (cycles) | us @ 1 GHz | prompt tokens/s @ 1 GHz | KV (MB) | activations (MB) | text (MB) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 64 | 40 | 2 | 355,286 | 355.3 | 180,137 | 9.2 | 18.19 | 1.54 |
-| 128 | 40 | 4 | 707,735 | 707.7 | 180,859 | 9.2 | 18.19 | 3.12 |
-| 320 | 40 | 8 | 1,593,995 | 1,594.0 | 200,753 | 9.2 | 18.19 | 6.40 |
-| 320 | 64 | 5 | 1,355,190 | 1,355.2 | 236,129 | 9.2 | 27.53 | 4.05 |
-| 640 | 32 | 20 | 3,958,459 | 3,958.5 | 161,679 | 15.4 | 15.07 | 16.25 |
-| 640 | 40 | 16 | 3,604,995 | 3,605.0 | 177,531 | 15.4 | 18.19 | 13.36 |
+| 64 | 40 | 2 | 356,300 | 356.3 | 179,624 | 8.0 | 9.99 | 1.56 |
+| 128 | 40 | 4 | 711,611 | 711.6 | 179,874 | 8.0 | 9.99 | 3.15 |
+| 320 | 40 | 8 | 1,605,729 | 1,605.7 | 199,286 | 8.0 | 9.99 | 6.46 |
+| 320 | 64 | 5 | 1,360,792 | 1,360.8 | 235,157 | 8.0 | 14.42 | 4.05 |
+| 640 | 32 | 20 | 3,965,752 | 3,965.8 | 161,382 | 12.9 | 8.52 | 16.31 |
+| 640 | 40 | 16 | 3,621,333 | 3,621.3 | 176,731 | 12.9 | 9.99 | 13.44 |
+| 960 | 40 | 24 | 5,945,292 | 5,945.3 | 161,472 | 17.8 | 9.99 | 21.10 |
 
-* The largest prompt that fits is 640 tokens (TTFT 3,604,995 cycles = 3.60 ms with 40 tokens per pass); 720 does not. What runs out is MEM for instruction text: the program has no loops, so every pass carries its own copy of all 30 layers' instructions (13.36 MB at 640 tokens). Larger passes need less text but a larger activation area (about 19 x tc words per bank and region), so tc = 40 fits where 64 does not.
+* The largest prompt that fits is 960 tokens (TTFT 5,945,292 cycles = 5.95 ms with 40 tokens per pass); a longer one does not. What runs out is MEM for instruction text: the program has no loops, so every pass carries its own copy of all 30 layers' instructions (21.10 MB at 960 tokens). Larger passes need less text but a larger activation area (about 9 x tc words per bank and region), so tc = 40 fits where 64 does not.
+* Three compiler changes made room (the limit was 640 tokens). Activation buffers are freed after their last reader, so a region needs about 9 x tc words per bank (the 9-head attention output is the largest buffer) instead of 19 x tc: 10.0 MB instead of 18.2 MB at tc = 40. V^T tiles store only their 192 used rows (the 3 KV heads of 64), 12 of 20 words per slice. And if MEM still runs short, attention runs one KV group (3 heads) at a time, which cuts its int32 buffers from 9 x tc to 3 x tc words for about a third more attention time; no run in this table needed that.
 * The time is not the matrix work. The softmax maximum over a K tile's 320 lanes runs on the SXMs as four pipelines of 9 x tc vectors per layer and pass (rotations by w, 2w, 3w, 4w for w = 1, 5, 25, 125), so scores+max is the largest operator. The scores are computed three times, for the maximum, the sum and A.V, because storing them would cost 9 x tc int32 words per K tile.
-* Largest operators at N = 640 (`results/smollm_ops_prefill640.csv`): scores+max 36%, softmax 16%, A.V 13%.
+* Largest operators at N = 960 (`results/smollm_ops_prefill960.csv`): scores+max 35%, softmax 17%, A.V 16%.
 
 ### Periodic prefill: pass bodies share instruction text (`results/smollm_prefill_periodic.csv`)
 
@@ -353,11 +356,11 @@ The ISA has no branches, so a pass cannot loop; instead, with `--periodic` every
 
 | prompt N | tokens per pass | passes | TTFT (cycles) | KV (MB) | text (MB) | refills shared | refills unshared after the check |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 128 | 40 | 4 | 938,412 | 11.3 | 3.07 | 1,204 | 349 |
-| 320 | 40 | 8 | 2,159,565 | 11.3 | 3.89 | 6,840 | 2,552 |
+| 128 | 40 | 4 | 942,187 | 10.0 | 3.15 | 1,231 | 369 |
+| 320 | 40 | 8 | 2,167,325 | 10.0 | 3.74 | 7,541 | 2,208 |
 
-* Each further pass adds about 0.21 MB of text (from N = 128 to 320). Without sharing a pass carries all 30 layers' text, about 0.8 MB at 40 tokens per pass.
-* The cost is time: at N = 128, TTFT is 938,412 cycles against 707,735 when passes overlap (33% more).
-* It does not reach 2,048 tokens. At 2,048 the KV cache alone is 46.1 MB (the decode table), which with the 173.2 MB of weight tiles leaves about 11 MB of the 230.7 MB, while the prefill activation area is 18.2 MB at 40 tokens per pass, before any instruction text.
+* Each further pass adds about 0.15 MB of text (from N = 128 to 320). Without sharing a pass carries all 30 layers' text, about 0.8 MB at 40 tokens per pass.
+* The cost is time: at N = 128, TTFT is 942,187 cycles against 711,611 when passes overlap (32% more).
+* It does not reach 2,048 tokens. At 2,048 the KV cache is 37.5 MB (the decode table), which with the 173.2 MB of weight tiles leaves about 20 MB of the 230.7 MB; the activation area (10.0 MB at 40 tokens per pass) and the attention buffers take most of that before any instruction text. Long periodic prompts also stop before the total runs out: a shared refill whose bytes differ between passes needs its own words on the same MEM slice, and the busiest slices fill first.
 
 Not modeled: the argmax on the logits, the host round trip, and real SmolLM weights.

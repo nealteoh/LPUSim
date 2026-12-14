@@ -118,15 +118,19 @@ runs in 6,374 cycles and matches its integer reference bit for bit (`make llama`
 One decode token of SmolLM-135M (d 576, 30 layers, 9 query and 3 KV heads of 64, FFN 1536, vocab
 49152, tied embeddings) runs as one scheduled program, bit-exact against an integer golden model,
 with random int8 weights and a random KV cache. It costs 76,051 cycles at context 63 and 91,332 at
-context 2,047 (76 to 91 us at 1 GHz). The largest context that fits on one chip is 2,240 tokens, with
-173 MB of weight tiles and 46 MB of KV cache. Prefill (`smollm --prefill N --chunk tc`) runs a prompt
-from an empty cache as one program, in passes of tc tokens, also bit-exact: TTFT is 1.59 ms for 320
-tokens and 3.60 ms for 640, the longest prompt that fits (instruction text runs out of MEM first).
+context 2,047 (76 to 91 us at 1 GHz). The largest context that fits on one chip is 2,560 tokens (all 8
+KV chunks), with 173 MB of weight tiles and 42 MB of KV cache (a V^T tile stores only its 192 used rows).
+Prefill (`smollm --prefill N --chunk tc`) runs a prompt from an empty cache as one program, in passes of
+tc tokens, also bit-exact: TTFT is 1.59 ms for 320 tokens and 5.95 ms for 960, the longest prompt that
+fits (instruction text runs out of MEM first). Activation buffers are freed after their last reader, so
+the prefill activation area is 10 MB at 40 tokens per pass; if MEM still runs short, attention runs one
+KV group at a time (`--attn-groups 3`, smaller buffers, about a third more attention time).
 With `--periodic` the pass bodies of one KV chunk are scheduled identically and share instruction
 text through the Ifetch planner (the ISA has no branches, so this stands in for a loop): each further
 pass costs about 0.3 MB of text instead of 0.8 MB, but passes no longer overlap, so TTFT is about a
-quarter to a third higher. A 2,048-token prefill still does not fit on one chip: its KV cache (46 MB) plus the
-weights (173 MB) leave about 11 MB, less than the prefill activation area alone.
+quarter to a third higher. A 2,048-token prefill still does not fit on one chip: its KV cache (about 37 MB)
+plus the weights (173 MB) leave about 20 MB, and activations and attention buffers take most of that
+before any instruction text.
 Mapping: `planning/smollm-plan.md`; numbers and the per-operator tables: `results/REPORT.md`.
 
 ## Reproduce everything (one command)

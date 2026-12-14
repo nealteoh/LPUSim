@@ -305,7 +305,9 @@ def smollm_section(R, w):
     chunks = lambda c: c // 320 + 1
     per_chunk = (int(big["cycles"]) - int(lo["cycles"])) / (chunks(cmax) - chunks(min(by)))
     w(f"* The largest context that fits is C = {cmax:,} ({cmax + 1:,} tokens with the new one), more than "
-      "SmolLM's own 2,048. The next token needs an 8th 320-token KV chunk, and that run stops with MEM full. At "
+      f"SmolLM's own 2,048. The next token needs KV chunk {chunks(cmax) + 1} (320 tokens each), and that run runs out "
+      "of MEM. A V^T tile stores only its 192 used rows (the 3 KV heads of 64), 12 of 20 words per slice; the "
+      "rows past 192 read back as rows 0 .. 127, and the lane mask after A.V zeroes those output lanes. At "
       f"C = {cmax:,}, MEM holds weights {big['weights_MB']} MB (1,688 tiles with padding), KV {big['kv_MB']} MB, "
       f"and instruction text {big['text_MB']} MB, plus a 4.6 MB area for activations and constants.")
     w(f"* A token costs {int(lo['cycles']):,} cycles at C = {min(by)} and {int(big['cycles']):,} at C = {cmax:,}. "
@@ -365,10 +367,16 @@ def prefill_section(R, w):
           f"{int(r['prompt_tokens_per_s']):,} | {r['kv_MB']} | {r['activation_area_MB']} | {r['text_MB']} |")
     w("")
     w(f"* The largest prompt that fits is {nmax:,} tokens (TTFT {int(best['cycles']):,} cycles = "
-      f"{float(best['us_at_1GHz']) / 1e3:.2f} ms with {best['chunk']} tokens per pass); 720 does not. What runs out is "
+      f"{float(best['us_at_1GHz']) / 1e3:.2f} ms with {best['chunk']} tokens per pass); a longer one does not. What runs out is "
       "MEM for instruction text: the program has no loops, so every pass carries its own copy of all 30 layers' "
       f"instructions ({best['text_MB']} MB at {nmax:,} tokens). Larger passes need less text but a larger "
-      "activation area (about 19 x tc words per bank and region), so tc = 40 fits where 64 does not.")
+      "activation area (about 9 x tc words per bank and region), so tc = 40 fits where 64 does not.")
+    w("* Three compiler changes made room (the limit was 640 tokens). Activation buffers are freed after their last "
+      "reader, so a region needs about 9 x tc words per bank (the 9-head attention output is the largest buffer) "
+      "instead of 19 x tc: 10.0 MB instead of 18.2 MB at tc = 40. V^T tiles store only their 192 used rows (the "
+      "3 KV heads of 64), 12 of 20 words per slice. And if MEM still runs short, attention runs one KV group (3 "
+      "heads) at a time, which cuts its int32 buffers from 9 x tc to 3 x tc words for about a third more attention "
+      "time; no run in this table needed that.")
     w("* The time is not the matrix work. The softmax maximum over a K tile's 320 lanes runs on the SXMs as four "
       "pipelines of 9 x tc vectors per layer and pass (rotations by w, 2w, 3w, 4w for w = 1, 5, 25, 125), so "
       "scores+max is the largest operator. The scores are computed three times, for the maximum, the sum and "
@@ -415,9 +423,14 @@ def periodic_section(R, w):
         r, p = same[0]
         w(f"* The cost is time: at N = {int(r['prompt'])}, TTFT is {int(r['cycles']):,} cycles against "
           f"{int(p['cycles']):,} when passes overlap ({100 * (int(r['cycles']) / int(p['cycles']) - 1):.0f}% more).")
-    w("* It does not reach 2,048 tokens. At 2,048 the KV cache alone is 46.1 MB (the decode table), which with the "
-      "173.2 MB of weight tiles leaves about 11 MB of the 230.7 MB, while the prefill activation area is 18.2 MB at 40 "
-      "tokens per pass, before any instruction text.")
+    dec = {int(r["context"]): r for r in read_csv(os.path.join(R, "smollm_decode.csv"))} if os.path.exists(os.path.join(R, "smollm_decode.csv")) else {}
+    if 2047 in dec:
+        kv = float(dec[2047]["kv_MB"])
+        w(f"* It does not reach 2,048 tokens. At 2,048 the KV cache is {kv:.1f} MB (the decode table), which with the "
+          f"173.2 MB of weight tiles leaves about {230.7 - 173.2 - kv:.0f} MB of the 230.7 MB; the activation area "
+          "(10.0 MB at 40 tokens per pass) and the attention buffers take most of that before any instruction text. "
+          "Long periodic prompts also stop before the total runs out: a shared refill whose bytes differ between "
+          "passes needs its own words on the same MEM slice, and the busiest slices fill first.")
     w("")
 
 

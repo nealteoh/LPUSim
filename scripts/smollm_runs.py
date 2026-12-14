@@ -22,11 +22,11 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CONTEXTS = [63, 319, 639, 959, 1279, 1599, 1919, 2047, 2239]
-TOO_BIG = 2240   # the first context with an 8th KV chunk
-PREFILL = [(64, 40), (128, 40), (320, 40), (320, 64), (640, 32), (640, 40)]   # (prompt tokens, tokens per pass)
-PREFILL_MAX = 640
-PREFILL_TOO_BIG = (720, 40)
+CONTEXTS = [63, 319, 639, 959, 1279, 1599, 1919, 2047, 2239, 2559]
+TOO_BIG = 2560   # the first context with a 9th KV chunk (V^T tiles of 12 words made room for the 8th)
+PREFILL = [(64, 40), (128, 40), (320, 40), (320, 64), (640, 32), (640, 40), (960, 40)]   # (prompt tokens, tokens per pass)
+PREFILL_MAX = 960
+PREFILL_TOO_BIG = (1000, 40)
 # periodic prefill (--periodic): the pass bodies of one KV chunk share instruction text
 PREFILL_PERIODIC = [(128, 40), (320, 40)]
 
@@ -68,7 +68,7 @@ def main():
     rows = []
     for ctx, rc, text in out:
         if ctx == TOO_BIG:
-            if "MEM full" not in text:
+            if "MEM full" not in text and "not enough activation slices" not in text:   # its tiles took the activation slices' words
                 sys.exit(f"error: context {ctx} was expected not to fit:\n" + "\n".join(text.splitlines()[-4:]))
             continue
         m = re.search(r"decode token: (\d+) cycles", text)
@@ -87,7 +87,7 @@ def main():
         w.writerows(rows)
     for r in rows:
         print(f"context {r[0]:>5}: {r[1]:>6} cycles per token ({r[3]} tokens/s at 1 GHz), {r[4]} tiles, KV {r[6]} MB")
-    print(f"context {TOO_BIG}: does not fit (an 8th KV chunk)")
+    print(f"context {TOO_BIG}: does not fit (a 9th KV chunk)")
 
     prow = []
     for (n, tc), rc, text in pre:

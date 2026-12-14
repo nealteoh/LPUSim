@@ -28,6 +28,7 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int layers = kLayers, ctx = 63, seed = 1, token = -1, prefill = 0, chunk = 64, reg = 0;
     bool reuse = true, brk = false, periodic = false;
+    int groups0 = 1;   // --attn-groups 3: prefill attention one KV group at a time (otherwise only when MEM runs short)
     std::string csv = "../planning/instruction-timing-table.csv", out;
     for (int i = 1; i < argc; ++i) {
         auto val = [&](const char* f) { return !std::strcmp(argv[i], f) && i + 1 < argc; };
@@ -43,6 +44,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--no-reuse")) reuse = false;
         else if (!std::strcmp(argv[i], "--break")) brk = true;
         else if (!std::strcmp(argv[i], "--periodic")) periodic = true;
+        else if (val("--attn-groups")) groups0 = std::atoi(argv[++i]);
         else { std::fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (token < 0) token = (seed * 7919) % kVocab;
@@ -75,6 +77,11 @@ int main(int argc, char** argv) {
         comp::IfetchOptions iopt;
         comp::IfetchStats ist;
         int unshare_tries = 0;
+        int attn_groups = groups0;
+        auto mem_short = [](const std::exception& e) {
+            const char* w = e.what();
+            return std::strstr(w, "MEM") != nullptr || std::strstr(w, "region full") != nullptr || std::strstr(w, "do not fit in a bank") != nullptr;
+        };
         Program prog;
         t0 = clk::now();
         for (;;) {
@@ -82,8 +89,15 @@ int main(int argc, char** argv) {
             simp = std::make_unique<Simulator>(fp, lat);
             ccp = std::make_unique<SmolCompiler>(net, *simp, *schp, fp, reuse);
             ccp->periodic = periodic;
-            if (prefill > 0) ccp->compile_prefill(prompt, chunk, reg);
-            else ccp->compile(token);
+            ccp->attn_groups = attn_groups;
+            try {
+                if (prefill > 0) ccp->compile_prefill(prompt, chunk, reg);
+                else ccp->compile(token);
+            } catch (const std::exception& e) {
+                if (!mem_short(e) || prefill == 0 || attn_groups > 1) throw;
+                attn_groups = kKvHeads;   // the 9-head attention buffers do not fit: one KV group at a time
+                continue;
+            }
             iopt.zones.clear();
             for (std::size_t p = 0; p < ccp->pass_tid.size(); ++p)
                 if (ccp->pass_tid[p] >= 0) iopt.zones.push_back({ccp->pass_base[p], ccp->pass_end[p] + 1, ccp->pass_tid[p]});   // + 1: an op may issue on the makespan cycle
@@ -92,9 +106,19 @@ int main(int argc, char** argv) {
                 break;
             } catch (const comp::UnshareFull& e) {
                 // shared pieces whose bytes differed found no MEM on their slice: plan them unshared
-                if (++unshare_tries > 8) throw;
+                if (++unshare_tries > 8) {
+                    if (prefill == 0 || attn_groups > 1) throw;
+                    attn_groups = kKvHeads;   // free the 9-head attention buffers' MEM and plan again
+                    unshare_tries = 0;
+                    iopt.no_share.clear();
+                    continue;
+                }
                 for (const auto& k : e.keys) iopt.no_share.insert(k);
             } catch (const std::exception& e) {
+                if (mem_short(e) && prefill > 0 && attn_groups == 1) {
+                    attn_groups = kKvHeads;
+                    continue;
+                }
                 if (!std::strstr(e.what(), "long idle gap") || iopt.fetch_reserve >= 16) throw;
                 ++iopt.fetch_reserve;
             }
@@ -106,6 +130,7 @@ int main(int argc, char** argv) {
         if (!iopt.zones.empty())
             std::printf("Ifetch: %zu pass bodies share text by template; %d refills shared, %d unshared after checking\n", iopt.zones.size(),
                         ist.shared, ist.unshared);
+        if (attn_groups > 1) std::printf("attention: one KV group (3 heads) at a time, the 9-head buffers do not fit\n");
         if (unshare_tries > 0)
             std::printf("Ifetch: planned %d more times, %zu pieces kept unshared (no MEM on their slice for their own words)\n", unshare_tries,
                         iopt.no_share.size());

@@ -265,8 +265,8 @@ int LlamaCompiler::abc(Pipe& P, const Tile& t, int e, int sub) {
         lw.name = P.p.name + " LW";
         const int e16 = lw.add_edge(16);
         for (int s = 0; s < 16; ++s)
-            for (int r = 0; r < kSuperlanes; r += t.words) {
-                const int id = lw.add_op(mem_op(false, t.slices[U(s)], t.at(s), t.words, r));
+            for (int r = 0; r < kSuperlanes; r += t.words) {   // a short tile's last read may be cut (rows alias)
+                const int id = lw.add_op(mem_op(false, t.slices[U(s)], t.at(s), std::min(t.words, kSuperlanes - r), r));
                 lw.produce(id, e16, s, 1);
             }
         POp o;

@@ -1,5 +1,46 @@
 # Rohan's work log
 
+## 2026-12-14: more room in MEM (freed buffers, short V^T, grouped attention fallback)
+
+**Done, bit-exact, 0 violations: prefill now fits 960 tokens (was 640), decode fits context 2,559
+(was 2,239, now all 8 KV chunks).** `make test` passes (new check: attention one KV group at a time,
+every intermediate checked); full `make` run, only the SmolLM results changed, the frozen validation
+summary is unchanged.
+
+* Freed activation buffers (`src/smollm.{h,cpp}`: `free_act`, first-fit `act`, `live_`): prefill
+  frees each buffer after its last reader. Measured peak per region 9 tc words per bank (the 9-head
+  attention output), was 19 tc, for tc = 8 .. 80. Prefill activation area 18.19 -> 9.99 MB at
+  tc = 40. Kept intermediates whose words were reused are skipped by the check (`stale`).
+* Short V^T tiles (memory reason, not a paper number): a V^T tile only uses rows 0 .. 191 (3 KV heads
+  of 64), so it is stored as 12 words per slice, not 20. LW reads the 12 words and then words 0 .. 7
+  again as rows 192 .. 319; those A.V output lanes are zeroed by the lane mask already there. The
+  LW emitter (`src/llama.cpp`) now cuts a short tile's last read to the words left (no change for
+  tiles whose words divide 20). KV at C = 2,047: 46.1 -> 37.5 MB.
+* Attention one KV group at a time (`attn_groups`, `--attn-groups 3`): the int32 score/max/sum
+  buffers shrink from 9 tc to 3 tc words (2.5 MB at tc = 40), but the groups share them and run one
+  after another: 400 tokens, 2 layers, 142,097 -> 186,978 cycles (+32%). So it is only a fallback:
+  `main_smollm` compiles again with it if MEM runs short. No run in `results/` needed it.
+* Ifetch bug fixed (`src/ifetch.cpp`, `Group::rsv`): a piece planned as an IQ's last one got no
+  reserve for a later Ifetch; if items came after it (text Reads, unshared pieces), it overflowed
+  ("piece 17 of MEM_E6 holds 253 B, planned 248 B"). Short V^T exposed it in the periodic test.
+* Cost: decode +0.1 to 0.6% cycles, prefill +0.3 to 0.8% (two LW reads per slice for V^T).
+  Decode C = 2,559: 93,527 cycles. Prefill 960 tokens / 40 per pass: TTFT 5,945,292 cycles, text
+  21.10 MB; 1,000 / 1,040 / 1,080 / 1,120 run out of MEM for instruction text
+  (`results/smollm_prefill.csv`, `results/smollm_decode.csv`).
+* Text sharing measured (periodic, 2 to 8 layers): inside pass-body windows ~98% of refills are
+  shared. Per pass, the gap between windows costs a fixed 88 vectors (one refill per MEM slice,
+  ~28 KB) whatever the layer count, and each new KV chunk needs a new master body. Periodic 960
+  tokens at 30 layers fails with "no MEM left to unshare": an unshared piece must get words on its
+  own slice, and the busiest slices fill first, while the total is far from full.
+
+Open:
+* `smollm --prefill 1280 --chunk 40 --periodic` (30 layers) segfaults in `Scheduler::place` called
+  from the Ifetch search (also with the binary before this change). ASAN run pending.
+* Next compiler round: unshared pieces onto another slice; one activation region (~5 MB); grouped
+  attention with its own scratch per group so groups overlap.
+* Then: merge raidul/onchip-argmax, finish real weights (per-lane requant, Raidul's study), repo
+  move to p29-lpusim (Neal).
+
 ## 2026-12-13 (late night): shared instruction text for prefill passes
 
 Not committed yet. **Done: `smollm --prefill N --periodic`, pass bodies share instruction text,

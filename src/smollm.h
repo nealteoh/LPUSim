@@ -49,6 +49,7 @@ public:
     std::vector<std::int64_t> pass_end;    // prefill (periodic): the cycle the body of pass p ends
     std::vector<int> pass_tid;             // prefill (periodic): template of pass p's body (the KV chunk), -1 = its own
     bool periodic = false;           // prefill: every pass starts after the previous one, from the same compiler state
+    int attn_groups = 1;             // prefill attention: 1 = all 9 query heads per pipeline, 3 = one KV group (3 heads) at a time
     std::int64_t logits_end = 0;     // cycle the last logit word is written
     // MEM words set aside for activations (two regions) and small constants, in the 16 activation slices
     std::uint64_t act_area_words() const { return 2ull * kAct * 2 * (kConstW + 2 * reg_w_); }   // 2 sides x 8 slices x 2 banks
@@ -70,7 +71,7 @@ private:
         Tile Sp;                                   // periodic prefill: this pass's v rows
         std::array<Tile, 2> Vp;                    // periodic prefill: their V^T (West, East: next to kp)
     };
-    struct Kept { std::string name; Buf b; int layer, off, t0, n, pass; };   // off: decode = golden word of word 0; prefill = slab or group
+    struct Kept { std::string name; Buf b; int layer, off, t0, n, pass; bool stale = false; };   // stale: its words were freed and may be reused   // off: decode = golden word of word 0; prefill = slab or group
 
     // memory
     Buf act(bool west, int copies, int n, const std::vector<const Buf*>& avoid = {}, int bank = -1);
@@ -82,14 +83,19 @@ private:
     const Tile& kp(const LayerTiles& T) const { return T.Kp[jl_ % 2 == 0 ? 1 : 0]; }      // the side opposite K[jl_]
     const Tile& vp(const LayerTiles& T) const { return T.Vp[jl_ % 2 == 0 ? 1 : 0]; }      // the side of kp
     void region(int r);
+    // Prefill with reuse frees an activation buffer after its last reader is placed; the space is reused
+    // within the layer (first fit). The scheduler orders a later write after the last read of a word.
+    bool frees() const { return prefill_ && reuse_; }
+    void free_act(const Buf& b);
     static Buf view(const Buf& b, int off, int n) { Buf v = b; v.base += off; v.n = n; return v; }
     using Vec = std::array<Buf, 2>;   // a 640-lane vector: one buffer per slab, on disjoint slices (written in the same cycle)
     Vec act2(bool west, int copies, const std::vector<const Buf*>& avoid = {}, std::array<int, 2> bank = {-1, -1});
+    void free_act(const Vec& v) { free_act(v[0]); free_act(v[1]); }
 
     // pipelines
     int rotate(Pipe& P, int e, int w, bool west, int set, const Buf* sel);
     Vec norm(const std::string& name, const Vec& x, float c, int copies);
-    int rd_heads(Pipe& P, const std::array<Buf, 3>& mq, int pref);   // 9 masked q words from 3 group buffers
+    int rd_heads(Pipe& P, const std::array<Buf, 3>& mq, int pref, int grp = -1);   // 9 masked q words from 3 group buffers (grp >= 0: that group's 3)
     int rd_rep(Pipe& P, const Buf& b, int off, int reps);       // rows off .. off + n_ - 1, reps times over
     int rd_words(Pipe& P, const Buf& b, int words);             // word w for n_ vectors in a row, w = 0 .. words-1
     Buf pool_buf(bool west, int copies, int n, const std::vector<const Buf*>& avoid);   // in tile slices, never reused
@@ -109,6 +115,7 @@ private:
     int cur_region_ = 0, layer_now_ = -1;
     std::array<int, 2> region_peak_{};   // words used per bank, per activation region (debug)
     std::array<std::array<int, 2>, sim::kMemSlices> cptr_{}, aptr_{}, ahigh_{};
+    std::array<std::array<std::vector<std::pair<int, int>>, 2>, sim::kMemSlices> live_;   // [begin, end) of live buffers (frees())
     std::vector<LayerTiles> lt_;
     std::vector<std::array<Tile, 2>> head_;    // [vocab slab][input slab]
     Tile ones_w_, ones_e_, perm_;

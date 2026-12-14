@@ -102,6 +102,7 @@ struct Group {
     std::int64_t rt = 0;               // its first text Read (chip cycles)
     std::int64_t send = INT64_MAX;     // end of its segment (chip cycles)
     int nin = 0;                       // index among this IQ's pieces of its segment
+    bool rsv = true;                   // len includes kFetchReserve (false: planned as the IQ's last piece)
 };
 
 struct IqPlan {
@@ -338,6 +339,7 @@ Program build_program(TextAllocator& cc, sched::Scheduler& sch, Simulator& sim, 
         }
         g0.T = INT64_MIN;
         g0.len = static_cast<std::uint32_t>(P.prefix[k] + (P.items.empty() ? 0 : kFetchReserve));
+        g0.rsv = !P.items.empty();
         g0.cap = kIqBytes;
         g0.limit = kIqBytes;
         P.groups.push_back(g0);
@@ -394,6 +396,12 @@ Program build_program(TextAllocator& cc, sched::Scheduler& sch, Simulator& sim, 
                 pref = &pref_v;
                 pref_n = it->second.n;
             }
+        }
+        if (!P.groups.back().rsv) {   // planned as the last piece (no reserve), but items came after it: it carries this Ifetch
+            Group& lg = P.groups.back();
+            lg.len += kFetchReserve;
+            lg.rsv = true;
+            if (lg.len > lg.cap) throw std::runtime_error("Ifetch: no room for a later Ifetch on " + fp.iq_name(iq));
         }
         std::uint64_t fetched_before = 0;
         for (const Group& g : P.groups) fetched_before += g.len;
@@ -626,6 +634,7 @@ Program build_program(TextAllocator& cc, sched::Scheduler& sch, Simulator& sim, 
         g.rt = rt;
         g.send = send;
         g.nin = nin;
+        g.rsv = best.k < P.items.size();
         if (shared) ++st->shared;
         if (tid >= 0)
             refs[{iq, tid}][1].recs.push_back(MasterRec{best.start - seg_begin(sg), best.slice, bank, base, best.n,
