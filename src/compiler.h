@@ -98,7 +98,7 @@ struct Layout {
 // Where build_program puts the instruction text that does not fit in the IQs.
 struct TextAllocator {
     virtual ~TextAllocator() = default;
-    virtual bool alloc_text(int g, int words, int* bank, int* base, bool commit) = 0;
+    virtual bool alloc_text(int g, int words, int* bank, int* base, bool commit, int only_bank = -1) = 0;   // only_bank >= 0: that bank only
 };
 
 class Compiler : public TextAllocator {
@@ -134,7 +134,7 @@ public:
 
     // Instruction text for Ifetch: `words` never-used MEM words on slice g (a constant, so only
     // clean space - never space runtime data used). commit = false only checks for room.
-    bool alloc_text(int g, int words, int* bank, int* base, bool commit) override;
+    bool alloc_text(int g, int words, int* bank, int* base, bool commit, int only_bank = -1) override;
     std::uint64_t text_words = 0;
 
 private:

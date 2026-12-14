@@ -117,8 +117,9 @@ Tile LlamaCompiler::load_tile(const Mat& w, int row0, int rows, int col0, int co
     return t;
 }
 
-bool LlamaCompiler::alloc_text(int g, int words, int* bank, int* base, bool commit) {
+bool LlamaCompiler::alloc_text(int g, int words, int* bank, int* base, bool commit, int only_bank) {
     for (int b : {1, 0}) {
+        if (only_bank >= 0 && b != only_bank) continue;
         int& nx = next_[U(g)][U(b)];
         if (nx + words > (b + 1) * kBankWords) continue;
         *bank = b;

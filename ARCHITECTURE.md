@@ -141,6 +141,21 @@ the final answer.
   few refills per IQ, but decode needs about 170 on one VXM IQ and the phantom bytes passed 640 B.
   The change leaves every ResNet cycle count unchanged and needs fewer refills, 184 instead of 192
   on ResNet-50.)
+* Shared text (`IfetchOptions::zones`, used by `smollm --prefill --periodic`) [Ours]. A zone is a
+  window of cycles whose program repeats exactly in other windows of the same template id (a
+  prefill pass body). Pieces never straddle a window edge. A window's pieces copy the slice, words,
+  streams and (except its first piece) start offset of the same IQ's pieces in the previous window of
+  its template, so its refills fetch those MEM words instead of new ones. Rules that keep windows
+  alike: a window's first refill starts at most `lead` cycles (the shortest gap) before it; a text
+  Read that lands after a window piece's window joins the next piece, never that one; the refill
+  right after a window tries the streams and vector count used after the previous window; an
+  unshared refill inside a window prefers a host MEM IQ piece that is not shared. Nothing here is
+  trusted: after planning, every shared piece's bytes are compared with the piece that owns its
+  words, and one that differs gets words of its own on its slice (same bank, or the other bank if it
+  has no write in the Read's cycle) and its text Read's address is patched, repeated until nothing
+  changes. If a slice has no words left for that, `UnshareFull` names the pieces and the driver
+  plans again with them never shared. The simulator's Ifetch byte check is the final word. Without
+  zones the planner's decisions are unchanged.
 
 ## 7. Simulator checks (`lpusim.cpp`)
 
@@ -261,3 +276,18 @@ of tc tokens (tc divides 320, so a pass stays inside one KV chunk); every pipeli
   cycles; the Ifetch planner then budgets the extra NOPs (`IfetchOptions::fetch_reserve`).
 * Checked: the whole KV cache (K rows, V^T columns of the prompt), the last pass's intermediates (all
   passes' with `--no-reuse`), and all 49,280 logits of the last token.
+
+Periodic prefill (`--periodic`): the pass bodies of one KV chunk are the same program, so they can
+share instruction text (section 6, zones). The ISA has no branches, so this is how a pass "loops".
+* Per pass: a prologue (embedding, the pass's RoPE rows and chunk-mask word copied to fixed words), a
+  gap of 100 cycles, the body (the 30 layers) at a fixed cycle, then an epilogue (the pass's K and V
+  rows copied into the chunk's K tile and staging tile; at a chunk's end, its V^T). Passes do not
+  overlap, and every pass starts from the same scheduler state (MXM planes, buffer flips).
+* Inside the body every address is fixed: the pass's own K and V rows go to short pass tiles (rows
+  alias: the LW re-reads the tile's words), their V^T to one pass tile pair shared by all layers, and
+  attention runs over the chunk tiles 0 .. jl plus the pass tile as one more tile (the chunk tile jl
+  masked by the chunk-mask word, the pass tile by the triangle from row 0).
+* The first pass (cold machine) and a short last pass have bodies of their own (template -1).
+* Cost: no pass overlap and the extra tile make a pass slower (TTFT +26% to +33% at 30 layers); the
+  pass tiles cost 2.1 MB of MEM. Gain: each further pass of a chunk adds about 0.3 MB of text instead
+  of 0.8 MB (640 tokens: 7.06 MB of text instead of 13.36).

@@ -70,7 +70,7 @@ public:
     // of those logits. The tokens themselves are given (teacher forcing): the schedule and its cycles do
     // not depend on which token comes next, only the data do.
     void compile(const std::vector<int>& tokens, int prefill = kT);
-    bool alloc_text(int g, int words, int* bank, int* base, bool commit) override;
+    bool alloc_text(int g, int words, int* bank, int* base, bool commit, int only_bank = -1) override;
 
     // Intermediates after the run, "name" = layer index + "." + field of LayerTrace ("0.n1"),
     // or x0 / nf; empty string = all match.

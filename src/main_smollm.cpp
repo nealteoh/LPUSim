@@ -27,7 +27,7 @@ using namespace lpu::smol;
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int layers = kLayers, ctx = 63, seed = 1, token = -1, prefill = 0, chunk = 64, reg = 0;
-    bool reuse = true, brk = false;
+    bool reuse = true, brk = false, periodic = false;
     std::string csv = "../planning/instruction-timing-table.csv", out;
     for (int i = 1; i < argc; ++i) {
         auto val = [&](const char* f) { return !std::strcmp(argv[i], f) && i + 1 < argc; };
@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
         else if (val("--csv")) out = argv[++i];
         else if (!std::strcmp(argv[i], "--no-reuse")) reuse = false;
         else if (!std::strcmp(argv[i], "--break")) brk = true;
+        else if (!std::strcmp(argv[i], "--periodic")) periodic = true;
         else { std::fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (token < 0) token = (seed * 7919) % kVocab;
@@ -73,17 +74,26 @@ int main(int argc, char** argv) {
         std::unique_ptr<SmolCompiler> ccp;
         comp::IfetchOptions iopt;
         comp::IfetchStats ist;
+        int unshare_tries = 0;
         Program prog;
         t0 = clk::now();
         for (;;) {
             schp = std::make_unique<sched::Scheduler>(fp, lat);
             simp = std::make_unique<Simulator>(fp, lat);
             ccp = std::make_unique<SmolCompiler>(net, *simp, *schp, fp, reuse);
+            ccp->periodic = periodic;
             if (prefill > 0) ccp->compile_prefill(prompt, chunk, reg);
             else ccp->compile(token);
+            iopt.zones.clear();
+            for (std::size_t p = 0; p < ccp->pass_tid.size(); ++p)
+                if (ccp->pass_tid[p] >= 0) iopt.zones.push_back({ccp->pass_base[p], ccp->pass_end[p] + 1, ccp->pass_tid[p]});   // + 1: an op may issue on the makespan cycle
             try {
                 prog = comp::build_program(*ccp, *schp, *simp, fp, iopt, &ist);
                 break;
+            } catch (const comp::UnshareFull& e) {
+                // shared pieces whose bytes differed found no MEM on their slice: plan them unshared
+                if (++unshare_tries > 8) throw;
+                for (const auto& k : e.keys) iopt.no_share.insert(k);
             } catch (const std::exception& e) {
                 if (!std::strstr(e.what(), "long idle gap") || iopt.fetch_reserve >= 16) throw;
                 ++iopt.fetch_reserve;
@@ -93,6 +103,12 @@ int main(int argc, char** argv) {
         Simulator& sim = *simp;
         SmolCompiler& cc = *ccp;
         (void)sch;
+        if (!iopt.zones.empty())
+            std::printf("Ifetch: %zu pass bodies share text by template; %d refills shared, %d unshared after checking\n", iopt.zones.size(),
+                        ist.shared, ist.unshared);
+        if (unshare_tries > 0)
+            std::printf("Ifetch: planned %d more times, %zu pieces kept unshared (no MEM on their slice for their own words)\n", unshare_tries,
+                        iopt.no_share.size());
         if (iopt.fetch_reserve > 11) std::printf("Ifetch: planned again with %d reserve bytes per refill (long idle gaps)\n", iopt.fetch_reserve);
         std::printf("compiled in %.1f s\n", secs(t0));
         if (brk) {

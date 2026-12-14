@@ -1,5 +1,46 @@
 # Rohan's work log
 
+## 2026-12-13 (late night): shared instruction text for prefill passes
+
+Not committed yet. **Done: `smollm --prefill N --periodic`, pass bodies share instruction text,
+bit-exact, 0 violations.** Without `--periodic` nothing changes: decode, the default prefill (same
+cycles, Ifetches and text as `results/smollm_prefill.csv`), the toy, the ResNets and the frozen
+validation summary are identical. `make test` passes and now also runs a periodic prefill.
+
+* Why: the TSP ISA has no branches, so a pass cannot loop; every pass carried its own copy of all
+  30 layers' text, and text ran out of MEM at 720 tokens. Now the compiler makes every pass body of
+  one KV chunk the same program, and the Ifetch planner lets later bodies fetch the earlier body's
+  MEM words. The simulator checks every fetched byte, so sharing cannot silently break the program.
+* Compiler (`src/smollm.{h,cpp}`): per pass a prologue (embedding, RoPE rows and chunk-mask word
+  copied to fixed words), a 100-cycle gap, the body at a fixed cycle with fixed addresses only (the
+  pass's K and V rows in short pass tiles, its V^T in one pass tile pair shared by all layers,
+  attention over the chunk tiles plus the pass tile), then an epilogue (rows copied into the K and
+  staging tiles; V^T at a chunk's end). Passes do not overlap.
+* Ifetch (`src/ifetch.{h,cpp}`, `IfetchOptions::zones`): refills of a window copy the previous
+  window's slice, words, streams and start; after planning every shared piece is byte-compared with
+  the words it fetches and unshared (new words, Read address patched) if it differs; if a slice is
+  full the driver plans again with those pieces unshared (`UnshareFull`). All of it only with zones.
+* Bugs found on the way, all fixed: a chunk's last V rows never reached its V^T; unsharing patched
+  only the first of a piece's two text Reads; unshared words in the other bank broke the bank rule
+  (now same bank, or the other one only if it has no write in that cycle).
+* Numbers (30 layers, 40 tokens per pass; `results/smollm_prefill_periodic.csv`, REPORT.md
+  "Periodic prefill"): 320 tokens: text **3.89 MB vs 6.40 MB**, TTFT 2,159,565 vs 1,593,995 cycles;
+  each further pass adds ~0.21 MB of text instead of ~0.8 MB. 640 tokens (run by hand, 7.5 min, not
+  in `make`): text **7.06 MB vs 13.36 MB**, TTFT 4,536,377 vs 3,604,995 (+26%), bit-exact, 0
+  violations. Pass tiles cost 2.1 MB of KV-area MEM (11.3 vs 9.2 MB). About 70% of refills in
+  repeated bodies share; the rest differ (mostly the first body after a different gap) and get
+  their own words.
+* Still the largest prompt: 640. 720 and 960 (40 per pass) and 800 (20 per pass) run out of MEM:
+  a third KV chunk adds 6.1 MB and the chip is already ~227 of 230.7 MB at 640. 720 at 32 per pass
+  hits a compiler limit (A.V pipeline out of streams with 4 tiles).
+* **2,048 tokens still does not fit, and text is not the reason any more.** At 2,048 the KV cache is
+  46.1 MB (decode table) and the weights 173.2 MB, which leaves about 11 MB of 230.7 MB; the prefill
+  activation area alone is 18.2 MB at 40 tokens per pass. Mohammad's "it won't fit" holds for a
+  single-chip prefill program.
+* Open: cheaper softmax max; on-chip argmax; real SmolLM weights; shrinking the prefill activation
+  area (the next limit for long prompts); periodic mode with overlapping passes (software
+  pipelining) to win back the TTFT.
+
 ## 2026-12-13 (night)
 
 Not committed yet. **Done: SmolLM-135M prefill (TTFT) as one program, bit-exact.** Decode numbers,

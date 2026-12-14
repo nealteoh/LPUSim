@@ -337,6 +337,7 @@ def smollm_section(R, w):
           "V^T row, so the rows are rebuilt from a token-major staging tile.")
     w("")
     prefill_section(R, w)
+    periodic_section(R, w)
     w("Not modeled: the argmax on the logits, the host round trip, and real SmolLM weights.")
     w("")
 
@@ -379,6 +380,44 @@ def prefill_section(R, w):
         top = sorted(ops, key=lambda r: -float(r["adds"]))[:3]
         w("* Largest operators at N = " + f"{nmax:,} (`results/{os.path.basename(ops_path)}`): " +
           ", ".join(f"{r['operator']} {100 * float(r['adds']) / total:.0f}%" for r in top) + ".")
+    w("")
+
+
+def periodic_section(R, w):
+    """Periodic prefill: pass bodies share instruction text (smollm --periodic, Ifetch zones in src/ifetch.h)."""
+    path = os.path.join(R, "smollm_prefill_periodic.csv")
+    if not os.path.exists(path):
+        return
+    rows = read_csv(path)
+    plain = {(int(r["prompt"]), int(r["chunk"])): r for r in read_csv(os.path.join(R, "smollm_prefill.csv"))}
+    w("### Periodic prefill: pass bodies share instruction text (`results/smollm_prefill_periodic.csv`)")
+    w("")
+    w("The ISA has no branches, so a pass cannot loop; instead, with `--periodic` every pass body of one KV chunk is "
+      "scheduled as the same program (fixed addresses, a fixed start cycle, no overlap between passes) and the Ifetch "
+      "planner lets later bodies fetch the earlier body's MEM words for each refill. Every shared refill's bytes are "
+      "compared with the words it fetches, and the simulator checks every fetched byte. Every run is bit-exact with 0 "
+      "violations. The first pass and a short last pass keep their own text.")
+    w("")
+    w("| prompt N | tokens per pass | passes | TTFT (cycles) | KV (MB) | text (MB) | refills shared | refills unshared after the check |")
+    w("|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for r in rows:
+        w(f"| {int(r['prompt']):,} | {r['chunk']} | {r['passes']} | {int(r['cycles']):,} | {r['kv_MB']} | {r['text_MB']} | "
+          f"{int(r['refills_shared']):,} | {int(r['refills_unshared']):,} |")
+    w("")
+    if len(rows) >= 2:
+        a, b = rows[0], rows[-1]
+        dp = int(b["passes"]) - int(a["passes"])
+        per_pass = (float(b["text_MB"]) - float(a["text_MB"])) / dp
+        w(f"* Each further pass adds about {per_pass:.2f} MB of text (from N = {int(a['prompt'])} to {int(b['prompt'])}). "
+          "Without sharing a pass carries all 30 layers' text, about 0.8 MB at 40 tokens per pass.")
+    same = [(r, plain[(int(r["prompt"]), int(r["chunk"]))]) for r in rows if (int(r["prompt"]), int(r["chunk"])) in plain]
+    if same:
+        r, p = same[0]
+        w(f"* The cost is time: at N = {int(r['prompt'])}, TTFT is {int(r['cycles']):,} cycles against "
+          f"{int(p['cycles']):,} when passes overlap ({100 * (int(r['cycles']) / int(p['cycles']) - 1):.0f}% more).")
+    w("* It does not reach 2,048 tokens. At 2,048 the KV cache alone is 46.1 MB (the decode table), which with the "
+      "173.2 MB of weight tiles leaves about 11 MB of the 230.7 MB, while the prefill activation area is 18.2 MB at 40 "
+      "tokens per pass, before any instruction text.")
     w("")
 
 

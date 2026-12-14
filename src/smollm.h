@@ -45,6 +45,10 @@ public:
     std::size_t wrong_logits(const Golden& gold, sim::Simulator& s) const;
     std::uint64_t kv_words = 0;      // K, V^T and staging tiles
     int tiles_used = 0;              // 320 x 320 tiles allocated (weights, KV, constants)
+    std::vector<std::int64_t> pass_base;   // prefill: the cycle no op of pass p may start before
+    std::vector<std::int64_t> pass_end;    // prefill (periodic): the cycle the body of pass p ends
+    std::vector<int> pass_tid;             // prefill (periodic): template of pass p's body (the KV chunk), -1 = its own
+    bool periodic = false;           // prefill: every pass starts after the previous one, from the same compiler state
     std::int64_t logits_end = 0;     // cycle the last logit word is written
     // MEM words set aside for activations (two regions) and small constants, in the 16 activation slices
     std::uint64_t act_area_words() const { return 2ull * kAct * 2 * (kConstW + 2 * reg_w_); }   // 2 sides x 8 slices x 2 banks
@@ -62,6 +66,9 @@ private:
         std::array<std::array<Tile, 5>, 2> down;   // [output slab][input slab]
         std::vector<Tile> K, Vt;                   // per 320-token chunk
         Tile S;                                    // staging: row f % 320 = v_f of the current chunk
+        std::array<Tile, 2> Kp;                    // periodic prefill: this pass's k' rows 0 .. tc - 1 (West, East)
+        Tile Sp;                                   // periodic prefill: this pass's v rows
+        std::array<Tile, 2> Vp;                    // periodic prefill: their V^T (West, East: next to kp)
     };
     struct Kept { std::string name; Buf b; int layer, off, t0, n, pass; };   // off: decode = golden word of word 0; prefill = slab or group
 
@@ -69,7 +76,11 @@ private:
     Buf act(bool west, int copies, int n, const std::vector<const Buf*>& avoid = {}, int bank = -1);
     Buf cnst(bool west, int n, const std::vector<const Buf*>& avoid = {});        // activation slices, constant area
     Buf pool_word(bool west, const std::vector<const Buf*>& avoid);               // one word in a tile slice
-    Tile tile(bool west, bool runtime, const std::function<void(int, Vector&)>& row);
+    Tile tile(bool west, bool runtime, const std::function<void(int, Vector&)>& row, int words = kSuperlanes);
+    void copy_rows(const std::string& name, const Tile& src, const Tile& dst, int row0);   // rows 0 .. n_ - 1 -> row0 ..
+    void vt_rebuild(int nl);   // periodic prefill: V^T of chunk jl_ in every layer, from S
+    const Tile& kp(const LayerTiles& T) const { return T.Kp[jl_ % 2 == 0 ? 1 : 0]; }      // the side opposite K[jl_]
+    const Tile& vp(const LayerTiles& T) const { return T.Vp[jl_ % 2 == 0 ? 1 : 0]; }      // the side of kp
     void region(int r);
     static Buf view(const Buf& b, int off, int n) { Buf v = b; v.base += off; v.n = n; return v; }
     using Vec = std::array<Buf, 2>;   // a 640-lane vector: one buffer per slab, on disjoint slices (written in the same cycle)
@@ -105,7 +116,8 @@ private:
     Buf cos_tab_, sin_tab_, tri_;              // prefill: RoPE per position, causal bias rows (pool slices)
     std::array<Buf, 2> scratch_;               // prefill: int32 running max / sum / A.V partials (pool slices)
     std::array<std::array<Buf, 2>, 2> tree_;   // prefill: max rounds' int32 input, ping-pong x 2 replicas (pool slices)
-    Buf mxb_, r2_;                             // prefill: max minus the causal bias (current chunk), r^2 (pool slices)
+    Buf mxb_, mxp_, r2_;                             // prefill: max minus the causal bias (current chunk), r^2 (pool slices)
+    Buf cosp_, sinp_, cmp_, cm_tab_;           // periodic prefill: this pass's RoPE rows and chunk mask (prologue copies)
     std::vector<Buf> sel_p_;                   // prefill: Select codes of the rotations by k w, w = 1, 5, 25, 125, k = 1..4
     bool prefill_ = false;
     int npos_ = 0;                             // prefill: prompt tokens

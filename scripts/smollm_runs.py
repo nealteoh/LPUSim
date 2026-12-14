@@ -27,6 +27,8 @@ TOO_BIG = 2240   # the first context with an 8th KV chunk
 PREFILL = [(64, 40), (128, 40), (320, 40), (320, 64), (640, 32), (640, 40)]   # (prompt tokens, tokens per pass)
 PREFILL_MAX = 640
 PREFILL_TOO_BIG = (720, 40)
+# periodic prefill (--periodic): the pass bodies of one KV chunk share instruction text
+PREFILL_PERIODIC = [(128, 40), (320, 40)]
 
 
 def main():
@@ -39,8 +41,10 @@ def main():
     os.makedirs(a.results, exist_ok=True)
 
     def run(ctx, ops=False):
-        if isinstance(ctx, tuple):   # prefill (N, tc)
+        if isinstance(ctx, tuple):   # prefill (N, tc), or (N, tc, "periodic")
             flags = ["--prefill", str(ctx[0]), "--chunk", str(ctx[1])]
+            if len(ctx) > 2:
+                flags.append("--periodic")
             if ops:
                 flags += ["--csv", os.path.join(a.results, f"smollm_ops_prefill{ctx[0]}.csv")]
         else:
@@ -53,11 +57,13 @@ def main():
 
     # the longest prefill runs first, so they overlap the rest
     jobs = [(PREFILL_TOO_BIG, False)] + [(j, j == (PREFILL_MAX, 40)) for j in reversed(PREFILL)]
+    jobs += [((n, tc, "periodic"), False) for n, tc in reversed(PREFILL_PERIODIC)]
     jobs += [(c, c in (63, 2047)) for c in CONTEXTS] + [(TOO_BIG, False)]
     with ThreadPoolExecutor(max_workers=a.jobs) as ex:
         allout = list(ex.map(lambda j: run(*j), jobs))
     out = [o for o in allout if not isinstance(o[0], tuple)]
-    pre = [o for o in allout if isinstance(o[0], tuple)]
+    pre = [o for o in allout if isinstance(o[0], tuple) and len(o[0]) == 2]
+    per = [o for o in allout if isinstance(o[0], tuple) and len(o[0]) == 3]
 
     rows = []
     for ctx, rc, text in out:
@@ -107,6 +113,30 @@ def main():
     for r in prow:
         print(f"prefill {r[0]:>4} tokens, {r[1]} per pass: TTFT {r[3]:>8} cycles ({r[5]} prompt tokens/s at 1 GHz), text {r[10]} MB")
     print(f"prefill {PREFILL_TOO_BIG[0]} tokens: does not fit")
+
+    qrow = []
+    for (n, tc, _), rc, text in per:
+        m = re.search(r"TTFT: (\d+) cycles", text)
+        mem = re.search(r"MEM: (\d+) tiles; weights ([\d.]+) MB, KV ([\d.]+) MB, constants ([\d.]+) MB, activation area ([\d.]+) MB, "
+                        r"text ([\d.]+) MB \((\d+) Ifetches", text)
+        tot = re.search(r"(\d+) ABC, (\d+) instructions, (\d+) violations", text)
+        sh = re.search(r"(\d+) pass bodies share text by template; (\d+) refills shared, (\d+) unshared", text)
+        if rc != 0 or not m or not mem or not tot or not sh or "BIT-EXACT" not in text or tot.group(3) != "0":
+            sys.exit(f"error: smollm --prefill {n} --chunk {tc} --periodic failed:\n" + "\n".join(text.splitlines()[-6:]))
+        cyc = int(m.group(1))
+        qrow.append([n, tc, -(-n // tc), cyc, f"{cyc / 1e3:.1f}", f"{n * 1e9 / cyc:.0f}", mem.group(1), mem.group(3), mem.group(4),
+                     mem.group(5), mem.group(6), mem.group(7), sh.group(1), sh.group(2), sh.group(3), tot.group(1), tot.group(2),
+                     "bit-exact"])
+    qrow.sort(key=lambda r: (r[0], r[1]))
+    with open(os.path.join(a.results, "smollm_prefill_periodic.csv"), "w", newline="") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(["prompt", "chunk", "passes", "cycles", "us_at_1GHz", "prompt_tokens_per_s", "tiles", "kv_MB", "constants_MB",
+                    "activation_area_MB", "text_MB", "ifetches", "shared_bodies", "refills_shared", "refills_unshared", "abc",
+                    "instructions", "check"])
+        w.writerows(qrow)
+    for r in qrow:
+        print(f"periodic prefill {r[0]:>4} tokens, {r[1]} per pass: TTFT {r[3]:>8} cycles, text {r[10]} MB, "
+              f"{r[13]} refills shared")
 
 
 if __name__ == "__main__":

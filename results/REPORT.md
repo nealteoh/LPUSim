@@ -347,4 +347,17 @@ The prompt runs as one program too: N tokens from an empty KV cache, in passes o
 * The time is not the matrix work. The softmax maximum over a K tile's 320 lanes runs on the SXMs as four pipelines of 9 x tc vectors per layer and pass (rotations by w, 2w, 3w, 4w for w = 1, 5, 25, 125), so scores+max is the largest operator. The scores are computed three times, for the maximum, the sum and A.V, because storing them would cost 9 x tc int32 words per K tile.
 * Largest operators at N = 640 (`results/smollm_ops_prefill640.csv`): scores+max 36%, softmax 16%, A.V 13%.
 
+### Periodic prefill: pass bodies share instruction text (`results/smollm_prefill_periodic.csv`)
+
+The ISA has no branches, so a pass cannot loop; instead, with `--periodic` every pass body of one KV chunk is scheduled as the same program (fixed addresses, a fixed start cycle, no overlap between passes) and the Ifetch planner lets later bodies fetch the earlier body's MEM words for each refill. Every shared refill's bytes are compared with the words it fetches, and the simulator checks every fetched byte. Every run is bit-exact with 0 violations. The first pass and a short last pass keep their own text.
+
+| prompt N | tokens per pass | passes | TTFT (cycles) | KV (MB) | text (MB) | refills shared | refills unshared after the check |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 40 | 4 | 938,412 | 11.3 | 3.07 | 1,204 | 349 |
+| 320 | 40 | 8 | 2,159,565 | 11.3 | 3.89 | 6,840 | 2,552 |
+
+* Each further pass adds about 0.21 MB of text (from N = 128 to 320). Without sharing a pass carries all 30 layers' text, about 0.8 MB at 40 tokens per pass.
+* The cost is time: at N = 128, TTFT is 938,412 cycles against 707,735 when passes overlap (33% more).
+* It does not reach 2,048 tokens. At 2,048 the KV cache alone is 46.1 MB (the decode table), which with the 173.2 MB of weight tiles leaves about 11 MB of the 230.7 MB, while the prefill activation area is 18.2 MB at 40 tokens per pass, before any instruction text.
+
 Not modeled: the argmax on the logits, the host round trip, and real SmolLM weights.

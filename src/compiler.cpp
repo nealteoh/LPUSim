@@ -370,8 +370,9 @@ std::vector<int> Compiler::pick_slices(bool west, int count, int size, int bank,
                              " words in bank " + std::to_string(bank));
 }
 
-bool Compiler::alloc_text(int g, int words, int* bank, int* base, bool commit) {
+bool Compiler::alloc_text(int g, int words, int* bank, int* base, bool commit, int only_bank) {
     for (int b : {1, 0}) {
+        if (only_bank >= 0 && b != only_bank) continue;
         const int a = alloc_common(free_clean_, {g}, words, b);
         if (a < 0) continue;
         *bank = b;

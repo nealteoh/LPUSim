@@ -171,6 +171,13 @@ public:
     std::uint64_t search_steps() const { return steps_; }
     std::uint64_t placed() const { return placed_; }
     std::int64_t word_ready(int g, int addr) const { return ready_[idx(g, addr)]; }
+    // A one-cycle Read already placed moves to the other bank of its slice (the Ifetch planner gives an
+    // unshared text piece new words): possible if that bank has no write in that cycle.
+    bool read_bank_free(int g, int bank, std::int64_t t) const {
+        std::int64_t end;
+        return !overlaps(bank_write_[static_cast<std::size_t>(g * 2 + bank)], t, t + 1, &end);
+    }
+    void add_read(int g, int bank, std::int64_t t) { insert(bank_read_[static_cast<std::size_t>(g * 2 + bank)], t, t + 1); }
 
     bool record_events = false;
     std::vector<EventOp> ev_ops;

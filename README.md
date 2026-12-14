@@ -122,6 +122,11 @@ context 2,047 (76 to 91 us at 1 GHz). The largest context that fits on one chip 
 173 MB of weight tiles and 46 MB of KV cache. Prefill (`smollm --prefill N --chunk tc`) runs a prompt
 from an empty cache as one program, in passes of tc tokens, also bit-exact: TTFT is 1.59 ms for 320
 tokens and 3.60 ms for 640, the longest prompt that fits (instruction text runs out of MEM first).
+With `--periodic` the pass bodies of one KV chunk are scheduled identically and share instruction
+text through the Ifetch planner (the ISA has no branches, so this stands in for a loop): each further
+pass costs about 0.3 MB of text instead of 0.8 MB, but passes no longer overlap, so TTFT is about a
+quarter to a third higher. A 2,048-token prefill still does not fit on one chip: its KV cache (46 MB) plus the
+weights (173 MB) leave about 11 MB, less than the prefill activation area alone.
 Mapping: `planning/smollm-plan.md`; numbers and the per-operator tables: `results/REPORT.md`.
 
 ## Reproduce everything (one command)
